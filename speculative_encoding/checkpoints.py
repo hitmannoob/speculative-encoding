@@ -58,7 +58,10 @@ def catalog_geometries(models) -> tuple[dict[str, SourceGeometry], dict[str, Tar
             window = (getattr(text, "sliding_window", None)
                       or getattr(text, "attention_chunk_size", None))
             layer_types = ["sliding_attention" if window is not None else "full_attention"] * layers
-        sources[key] = SourceGeometry(streams=layers + 1, width=int(text.hidden_size))
+        from speculative_encoding.looped import is_looped, source_streams
+
+        streams = source_streams(text) if is_looped(text) else layers + 1
+        sources[key] = SourceGeometry(streams=streams, width=int(text.hidden_size))
         targets[key] = TargetGeometry(layers=layers, width=int(text.hidden_size),
                                       layer_types=tuple(layer_types))
     return sources, targets
@@ -310,6 +313,93 @@ def load_checkpoint(path, sources=None, targets=None, dtype=None, map_location="
         return load_split(path, sources, targets, dtype=dtype, map_location=map_location)
     load = load_bundle if kind == "milestone" else load_export
     return load(path, sources=sources, targets=targets, dtype=dtype, map_location=map_location)
+
+
+# ---- Adding a source ---------------------------------------------------------------------------
+# A model the checkpoint was not trained with joins as a new source: its own encoder gains,
+# input maps and per-stream state (``SOURCE_PARAMETERS``), next to the frozen shared blocks.
+# Only those tensors are trained; ``source_state`` / ``load_source_state`` move them in and
+# out as one small file, in the split format's ``source-<model>.pt`` layout.
+
+def add_source(translator: UnifiedTranslator, key: str, geometry: SourceGeometry, *,
+               state_init: str = "random", references: dict | None = None,
+               generator: torch.Generator | None = None) -> None:
+    """Register ``key`` as a source of ``translator`` with freshly initialized weights, as
+    ``UnifiedEncoder`` initializes them: unit gains, uniform input maps, small random
+    states. ``state_init="depth_mean"`` starts each stream's state at the mean, over the
+    checkpoint's sources, of their state at the same relative depth (linear interpolation
+    across streams), so the shared blocks first see this source like an average one.
+    ``references``: ``{model: states [streams, width]}`` to average instead of the
+    translator's own sources (``checkpoint_states``, for a translator loaded without them)."""
+
+    from speculative_encoding.translator.model import _interp
+
+    encoder, name = translator.encoder, _key(key)
+    if name in encoder.states:
+        raise ValueError(f"{key} is already a source of this translator")
+    reference = next(encoder.blocks.parameters())
+    device, dtype, width = reference.device, reference.dtype, translator.config.width
+    streams, model_width = int(geometry.streams), int(geometry.width)
+
+    def uniform(*shape, bound):
+        values = torch.rand(*shape, generator=generator, dtype=torch.float32)
+        return (values * 2 - 1) * bound
+
+    gains = torch.ones(streams, model_width)
+    maps = uniform(streams, model_width, width, bound=1.0 / model_width ** 0.5)
+    if state_init == "random":
+        state = torch.randn(streams, width, generator=generator) * 0.02
+    elif state_init == "depth_mean":
+        references = dict(encoder.states) if references is None else dict(references)
+        if not references:
+            raise ValueError("depth_mean needs reference states: load the translator with its "
+                             "sources or pass references=checkpoint_states(folder)")
+        state = torch.stack([_interp(streams, value.shape[0]) @ value.detach().float().cpu()
+                             for value in references.values()]).mean(0)
+    else:
+        raise ValueError(f"state_init: random or depth_mean, not {state_init!r}")
+    for table, value in ((encoder.gains, gains), (encoder.maps, maps), (encoder.states, state)):
+        table[name] = torch.nn.Parameter(value.to(device=device, dtype=dtype))
+    encoder.sources[key] = geometry
+    translator.sources[key] = geometry
+
+
+def checkpoint_states(folder) -> dict[str, torch.Tensor]:
+    """Every source's per-stream state ``[streams, width]`` in a milestone or split folder,
+    read through mmap without loading the (large) input maps."""
+
+    folder = Path(folder)
+    kind = checkpoint_format(folder)
+    if kind == "milestone":
+        tables = [_torch_load(folder / "encoder.pt", "cpu")]
+        prefix = "states."
+    elif kind == "split":
+        manifest = json.loads((folder / "manifest.json").read_text())
+        tables = [_torch_load(folder / name, "cpu")
+                  for name in manifest["files"]["sources"].values()]
+        prefix = "encoder.states."
+    else:
+        raise ValueError(f"{folder}: checkpoint_states reads milestone or split folders")
+    return {name[len(prefix):]: value.float().clone() for table in tables
+            for name, value in table.items() if name.startswith(prefix)}
+
+
+def source_state(translator: UnifiedTranslator, key: str) -> dict:
+    """One source's tensors, keyed as in the translator's state dict."""
+
+    name = _key(key)
+    return {f"encoder.{part}.{name}": getattr(translator.encoder, part)[name].detach()
+            for part in SOURCE_PARAMETERS}
+
+
+def load_source_state(translator: UnifiedTranslator, key: str, state: dict) -> None:
+    """Copy ``source_state``'s tensors into an added source of the same geometry."""
+
+    _check_keys(state, set(source_state(translator, key)), f"source {key}")
+    name = _key(key)
+    with torch.no_grad():
+        for part in SOURCE_PARAMETERS:
+            getattr(translator.encoder, part)[name].copy_(state[f"encoder.{part}.{name}"])
 
 
 # ---- Saving a translator -----------------------------------------------------------------------

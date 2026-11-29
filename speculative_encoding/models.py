@@ -88,7 +88,15 @@ CATALOG = {
     "granite42-8b": CatalogModel(
         "ibm-granite/granite-4.2-8b",
         "a7042144125ce5ae64f89610e8289647fc000b9a", "granite4"),
+    # Looped hybrid (layers 6-17 run three times: 49 source streams); a source only, see
+    # speculative_encoding.looped. Ships NVFP4/MXFP8 weights, dequantized to bf16 on load.
+    "inkling2-mini": CatalogModel(
+        "thinkingmachines/Inkling-2-Mini",
+        "c9d028302cd0f035fdf8e7e91f089a4ce94d2195", "inkling2"),
 }
+
+# Families whose decoders loop over layers: loaded as ``looped.LoopedSource``.
+LOOPED_FAMILIES = {"inkling2"}
 
 
 def load_model(key: str, *, device="cuda", token: str | None = None,
@@ -99,6 +107,12 @@ def load_model(key: str, *, device="cuda", token: str | None = None,
         AutoModelForImageTextToText)
 
     spec = CATALOG[key]
+    if spec.family in LOOPED_FAMILIES:
+        from speculative_encoding.looped import load_looped
+
+        interface = load_looped(spec.hf_id, spec.revision, device=device, token=token,
+                                dtype=dtype, check=check, name=key)
+        return interface, load_tokenizer(key, token=token)
     pinned = dict(revision=spec.revision, token=token, trust_remote_code=False)
     config = AutoConfig.from_pretrained(spec.hf_id, **pinned)
     architectures = tuple(getattr(config, "architectures", None) or ())
@@ -136,9 +150,14 @@ def load_tokenizer(key: str, *, token: str | None = None):
 
     spec = CATALOG[key]
     options = {"fix_mistral_regex": True} if spec.family == "ministral3" else {}
-    return AutoTokenizer.from_pretrained(
+    tokenizer = AutoTokenizer.from_pretrained(
         spec.hf_id, revision=spec.revision, token=token,
         trust_remote_code=False, **options)
+    if spec.family in LOOPED_FAMILIES:
+        from speculative_encoding.looped import patch_chat_template
+
+        patch_chat_template(tokenizer)
+    return tokenizer
 
 
 __all__ = ["CATALOG", "CatalogModel", "load_model", "load_tokenizer"]
@@ -158,7 +177,10 @@ def catalog_geometry(key):
     config = AutoConfig.from_pretrained(spec.hf_id, revision=spec.revision,
                                         token=os.environ.get("HF_TOKEN"), trust_remote_code=False)
     text = config.get_text_config(decoder=True)
-    return int(text.num_hidden_layers) + 1, int(text.hidden_size)
+    from speculative_encoding.looped import is_looped, source_streams
+
+    streams = source_streams(text) if is_looped(text) else int(text.num_hidden_layers) + 1
+    return streams, int(text.hidden_size)
 
 
 def load_catalog(key, device):
@@ -244,8 +266,11 @@ def source_rows_host(interface, header_ids, doc_ids, device):
     """The source's hidden states (the raw embedding output, then every layer's output, header
     dropped) captured into a reused pinned host buffer one layer at a time during the
     source's prefill: no stack of every layer on the GPU (a Gemma 3 source at 128k needs
-    47 GB for it, twice during the stack). Returns ``HostRows``."""
+    47 GB for it, twice during the stack). Returns ``HostRows``. A looped source
+    (``looped.LoopedSource``) captures its own visits."""
 
+    if hasattr(interface, "source_rows_host"):
+        return interface.source_rows_host(header_ids, doc_ids, device)
     device = torch.device(device)
     ids = torch.tensor(list(header_ids) + list(doc_ids), device=device)
     tokens, streams, width = int(ids.numel()), len(interface.layers) + 1, interface.width

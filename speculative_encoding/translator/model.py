@@ -729,7 +729,8 @@ class UnifiedTranslator(nn.Module):
             config=None):
         super().__init__()
         self.config = config or UnifiedConfig()
-        sources = source_geometries or REFERENCE_SOURCES
+        # {} means no sources (a translator a new source is added to), not the reference set.
+        sources = REFERENCE_SOURCES if source_geometries is None else source_geometries
         self.sources = {
             model: value if isinstance(value, SourceGeometry)
             else SourceGeometry(**value) for model, value in sources.items()}
