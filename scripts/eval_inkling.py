@@ -163,9 +163,11 @@ def qa_receiver(run: str, receiver: str, count: int = 100, seed: int = 1234,
 
     from speculative_encoding import prompts as P
 
-    # The receiver's bf16 cache self-check tolerance: the paper jobs ran at 3e-2 (the library
-    # default is 2e-2); Gemma 3/4 measure 2.4e-2 on the RTX PRO 6000.
-    os.environ.setdefault("UT_BF16_CACHE_TOLERANCE", "3e-2")
+    # The receiver's bf16 cache self-check tolerance (library default 2e-2; the paper jobs ran
+    # at 3e-2). On the RTX PRO 6000 Gemma 3 measures 3.1e-2 and Gemma 4 5.6e-2 in bf16 while
+    # both pass in fp32 at 6e-7 / 2.4e-6 (receiver_check): recomputation noise, as the
+    # catalog's rule requires before raising it.
+    os.environ.setdefault("UT_BF16_CACHE_TOLERANCE", "6e-2")
     started = time.perf_counter()
     try:
         enc, level, step = _encoder(run, receiver, state_file)
@@ -268,6 +270,38 @@ def _tag(state_file: str) -> str:
     return Path(state_file).stem
 
 
+@app.function(image=image, gpu=GPU, volumes=VOLUMES, secrets=SECRETS, timeout=60 * 60,
+              memory=131072, max_containers=1)
+def receiver_check(receiver: str) -> str:
+    """The receiver's cache self-check in fp32 (exact path: ~1e-5) and twice in bf16 (the
+    recomputation noise a bf16 tolerance has to cover), the catalog's rule for raising a
+    bf16 tolerance."""
+
+    import gc
+
+    import torch
+
+    from speculative_encoding import models as se_models
+    from speculative_encoding.translator.hf import SelfCheckError
+
+    report = {"job": "receiver_check", "receiver": receiver}
+    for name, dtype in (("fp32", torch.float32), ("bf16_a", torch.bfloat16),
+                        ("bf16_b", torch.bfloat16)):
+        interface, _ = se_models.load_model(receiver, device="cuda", dtype=dtype, check=False)
+        try:
+            # A wide dtype checks at 1e-4; bf16 at a loose bound here, to measure its error.
+            import os
+
+            os.environ["UT_BF16_CACHE_TOLERANCE"] = "1.0"
+            report[name] = interface.self_check()
+        except SelfCheckError as error:
+            report[name] = {"error": str(error)}
+        del interface
+        gc.collect()
+        torch.cuda.empty_cache()
+    return _plain(report)
+
+
 def _save(name, text):
     out = HERE / "runs"
     out.mkdir(exist_ok=True)
@@ -281,6 +315,12 @@ def qa(run: str, receivers: str = "ministral3-8b,qwen3-14b", count: int = 100,
     for receiver, text in zip(names, qa_receiver.starmap(
             [(run, receiver, count, 1234, state_file) for receiver in names])):
         _save(f"eval-qa-{run}-{_tag(state_file)}-{receiver}.json", text)
+
+
+@app.local_entrypoint()
+def check(receivers: str = "gemma3-12b,gemma4-12b"):
+    for receiver in receivers.split(","):
+        _save(f"receiver-check-{receiver}.json", receiver_check.remote(receiver))
 
 
 @app.local_entrypoint()
