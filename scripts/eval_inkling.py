@@ -86,9 +86,10 @@ def _questions(count: int, seed: int):
     return rows
 
 
-def _encoder(run: str, receiver: str, state_file: str):
+def _encoder(run: str, receiver: str, state_file: str, ratios=()):
     """Inkling (loaded once per container) + the released translator for ``receiver`` with
-    the trained Inkling weights, as a ``SpeculativeEncoder``."""
+    the trained Inkling weights, as a ``SpeculativeEncoder``. ``ratios``: also load the
+    released 128x compressor for each ratio (its slot count follows the ratio)."""
 
     import torch
     from transformers import AutoTokenizer
@@ -99,13 +100,18 @@ def _encoder(run: str, receiver: str, state_file: str):
 
     source = looped.load_looped(INKLING_DIR, None, device="cuda", name=LOOPED)
     tokenizer = looped.patch_chat_template(AutoTokenizer.from_pretrained(INKLING_DIR))
-    folder = checkpoints.resolve("qwen3-14b", receiver).checkpoint
-    translator = checkpoints.load_checkpoint(folder, sources=[], targets=[receiver])
+    found = checkpoints.resolve("qwen3-14b", receiver, ratios=[128] if ratios else [])
+    folder = found.checkpoint
+    # The compressor reads the question through the receiver's own encoder input maps, so
+    # with compression the receiver is loaded as a source too.
+    translator = checkpoints.load_checkpoint(folder, sources=[receiver] if ratios else [],
+                                             targets=[receiver])
     checkpoints.add_source(translator, LOOPED, source.source_geometry())
     saved = torch.load(Path("/runs") / run / state_file, map_location="cpu")
     checkpoints.load_source_state(translator, LOOPED, saved.get("source", saved))
+    compressors = {float(r): found.compressors[128.0] for r in ratios}
     enc = SpeculativeEncoder(translator, LOOPED, receiver, device="cuda", level=0,
-                             models={LOOPED: (source, tokenizer)})
+                             models={LOOPED: (source, tokenizer)}, compressors=compressors)
     hf_cache.commit()
     for level, compiled in LEVELS:
         try:
@@ -264,6 +270,89 @@ def speed_receiver(run: str, receiver: str = "ministral3-8b", lengths: str = "81
     return out
 
 
+@app.function(image=image, gpu=GPU, volumes=VOLUMES, secrets=SECRETS, timeout=3 * 60 * 60,
+              memory=196608, max_containers=2)
+def compress_receiver(run: str, receiver: str, state_file: str, counts: dict,
+                      ratios: tuple = (128.0, 32.0), seed: int = 2026) -> str:
+    """Inkling as sender with the released query-conditioned compressor: each question answered
+    from the native document, the full translated cache and each compressed cache. The
+    compressor was trained at 128x; other ratios reuse its weights with more slots."""
+
+    import os
+
+    import torch
+
+    os.environ.setdefault("UT_BF16_CACHE_TOLERANCE", "6e-2")  # see qa_receiver
+    started = time.perf_counter()
+    enc, level, step = _encoder(run, receiver, state_file, ratios=ratios)
+    enc.chunk = 8192
+    rows = _suite_rows(counts, seed)
+    path = Path(f"/runs/{run}/compress-{_tag(state_file)}-{receiver}.jsonl")
+    results = []
+    with open(path, "w") as handle:
+        for index, row in enumerate(rows):
+            max_tokens = {"short": 32, "yesno": 8, "choice": 8}[row["grade"]]
+            record = {"task": row["task"], "id": row["id"], "gold": row["gold"]}
+            try:
+                question = enc.question(row["question"], max_tokens=max_tokens)
+                doc = enc.encode(row["document"], questions=[question], ratios=list(ratios))
+                record["doc_tokens"] = doc.full.doc_tokens
+                arms = [("native", doc.full, True), ("full", doc.full, False)]
+                arms += [(f"c{r:g}", doc.compressed[(question.row_id, r)], False)
+                         for r in ratios]
+                for arm, item, native in arms:
+                    text = enc.answer_hf(item, [question], native=native)[0]["text"]
+                    record[arm] = {"reply": text.strip()[:160], **_grade(row, text)}
+                    if arm.startswith("c"):
+                        record[arm]["slots"] = item.meta["slots"]
+                del doc
+            except torch.OutOfMemoryError as error:
+                record["skipped"] = f"OOM: {str(error)[:120]}"
+                torch.cuda.empty_cache()
+            results.append(record)
+            handle.write(json.dumps(record) + "\n")
+            if index % 20 == 19:
+                handle.flush()
+                runs.commit()
+    arms = ["native", "full"] + [f"c{r:g}" for r in ratios]
+    tasks = {}
+    for result in results:
+        t = tasks.setdefault(result["task"], {"n": 0, "skipped": 0, **{a: 0 for a in arms}})
+        if result.get("skipped"):
+            t["skipped"] += 1
+            continue
+        t["n"] += 1
+        for arm in arms:
+            t[arm] += result[arm]["correct"]
+        for arm in arms[2:]:
+            t.setdefault(f"{arm}_only_full", 0)
+            t.setdefault(f"{arm}_only_compressed", 0)
+            t[f"{arm}_only_full"] += result["full"]["correct"] and not result[arm]["correct"]
+            t[f"{arm}_only_compressed"] += result[arm]["correct"] and not result["full"]["correct"]
+            t.setdefault(f"{arm}_slots", 0)
+            t[f"{arm}_slots"] += result[arm]["slots"]
+        t.setdefault("doc_tokens", 0)
+        t["doc_tokens"] += result["doc_tokens"]
+    for t in tasks.values():
+        if not t["n"]:
+            continue
+        t["doc_tokens"] = round(t["doc_tokens"] / t["n"])
+        for arm in arms[2:]:
+            t[f"{arm}_slots"] = round(t[f"{arm}_slots"] / t["n"])
+            t[f"{arm}_vs_full"] = round(t[arm] / max(1, t["full"]), 4)
+            t[f"{arm}_vs_native"] = round(t[arm] / max(1, t["native"]), 4)
+            t[f"{arm}_mcnemar_p"] = round(_mcnemar(t[f"{arm}_only_full"],
+                                                   t[f"{arm}_only_compressed"]), 4)
+    runs.commit()
+    report = {"job": "compress", "run": run, "receiver": receiver, "state": _tag(state_file),
+              "ratios": list(ratios), "level": level, "tasks": tasks,
+              "seconds": round(time.perf_counter() - started, 1)}
+    text = _plain(report)
+    Path(f"/runs/{run}/compress-{_tag(state_file)}-{receiver}.json").write_text(text)
+    runs.commit()
+    return text
+
+
 @app.function(image=image, volumes={"/hf": hf_cache}, timeout=30 * 60, cpu=4, memory=16384)
 def suite_preview(counts: dict, seed: int = 2026) -> str:
     """CPU only: the graders on fixed replies, McNemar, and a few built rows per task."""
@@ -369,7 +458,8 @@ def _suite_rows(counts: dict, seed: int):
             answer = item["answer"]
             gold = answer if isinstance(answer, str) and answer.isalpha() else LETTERS[int(answer)]
             listed = "\n".join(f"{LETTERS[k]}) {text}" for k, text in enumerate(options))
-            rows.append({"task": task, "id": item.get("example_id", f"{task}-{i}"),
+            # RACE's example_id names the article, shared by its questions: add the index.
+            rows.append({"task": task, "id": f"{item.get('example_id', task)}-{i}",
                          "document": item["article"],
                          "question": f"{item['question']}\n\n{listed}\n\n{CHOICE.strip()}",
                          "gold": gold, "letters": LETTERS[:len(options)], "grade": "choice"})
@@ -573,6 +663,16 @@ def suite(run: str = "ink-s2", state_file: str = "state-step1500.pt",
     for receiver, text in zip(names, suite_receiver.starmap(
             [(run, receiver, state_file, counts) for receiver in names])):
         _save(f"suite-{run}-{_tag(state_file)}-{receiver}.json", text)
+
+
+@app.local_entrypoint()
+def compress(run: str = "ink-s2", state_file: str = "state-step1500.pt",
+             receivers: str = "ministral3-8b,qwen3-14b", tasks: str = "quality=60,long16k=30"):
+    counts = {name: int(count) for name, count in (item.split("=") for item in tasks.split(","))}
+    names = receivers.split(",")
+    for receiver, text in zip(names, compress_receiver.starmap(
+            [(run, receiver, state_file, counts) for receiver in names])):
+        _save(f"compress-{run}-{_tag(state_file)}-{receiver}.json", text)
 
 
 @app.local_entrypoint()
