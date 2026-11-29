@@ -264,10 +264,252 @@ def speed_receiver(run: str, receiver: str = "ministral3-8b", lengths: str = "81
     return out
 
 
+@app.function(image=image, volumes={"/hf": hf_cache}, timeout=30 * 60, cpu=4, memory=16384)
+def suite_preview(counts: dict, seed: int = 2026) -> str:
+    """CPU only: the graders on fixed replies, McNemar, and a few built rows per task."""
+
+    checks = {
+        "short_exact": _grade({"grade": "short", "gold": "Vince Staples"}, "Vince Staples."),
+        "short_bold_extra": _grade({"grade": "short", "gold": "Vince Staples"},
+                                   "**Vince Staples** released it"),
+        "short_wrong": _grade({"grade": "short", "gold": "Vince Staples"}, "Kendrick Lamar"),
+        "squad_alias": _grade({"grade": "short", "gold": "1889", "golds": ["1889"]}, "In 1889"),
+        "yes_no": [_grade({"grade": "yesno", "gold": "no"}, t)["correct"]
+                   for t in ("No.", "**Yes**, because", "no, it is not")],
+        "choice": [_grade({"grade": "choice", "gold": "C", "letters": "ABCD"}, t)
+                   for t in ("C", "**C)** Measure", "The answer is B", "A) is wrong; C")],
+        "mcnemar": [_mcnemar(0, 0), _mcnemar(2, 4), _mcnemar(0, 10), _mcnemar(9, 1)],
+    }
+    rows = _suite_rows(counts, seed)
+    hf_cache.commit()
+    preview = [{"task": r["task"], "gold": r["gold"], "letters": r.get("letters"),
+                "question_tail": r["question"][-160:], "document_chars": len(r["document"]),
+                "evidence_at": r.get("evidence_at")} for r in rows]
+    return _plain({"checks": checks, "rows": preview})
+
+
 def _tag(state_file: str) -> str:
     """``latest`` / ``source-inkling2-mini-step1000`` / ``state-step1500``: which weights."""
 
     return Path(state_file).stem
+
+
+# ---- The evaluation suite: paired per-question results, strict grading -------------------------
+# Every question is answered twice by the same receiver, from Inkling's translated cache and from
+# the document itself, so the two arms are paired. Instructions keep answers short so they can
+# be graded strictly: SQuAD-style exact match / F1 for short answers, yes/no for BoolQ and the
+# option letter for multiple choice. In distribution: HotpotQA and SQuAD validation (the
+# training data used their train splits). Out of distribution (never trained on): BoolQ, RACE
+# (high school) and QuALITY (~5k-token stories). Long: HotpotQA evidence placed at a random
+# point inside WikiText filler of 16k or 32k tokens (training stopped at 8k).
+
+SHORT = " Answer with just the answer, in a few words, with no explanation."
+YESNO = " Answer with yes or no only."
+CHOICE = " Reply with the letter of the correct option only."
+LETTERS = "ABCDEFGH"
+SUITE = {"hotpotqa": 100, "squad": 100, "boolq": 100, "race": 100, "quality": 60,
+         "long16k": 30, "long32k": 25}
+
+
+def _options(options):
+    if isinstance(options, str):  # QuALITY stores the list as its repr
+        import ast
+
+        options = ast.literal_eval(options)
+    return list(options)
+
+
+def _hotpot_document(item):
+    return "\n\n".join(f"{title}\n{''.join(sentences)}" for title, sentences in
+                       zip(item["context"]["title"], item["context"]["sentences"]))
+
+
+def _suite_rows(counts: dict, seed: int):
+    from datasets import load_dataset
+
+    rng = random.Random(seed)
+    rows = []
+
+    def pick(data, count):
+        return rng.sample(range(len(data)), min(count, len(data)))
+
+    if counts.get("hotpotqa") or counts.get("long16k") or counts.get("long32k"):
+        hotpot = load_dataset("hotpotqa/hotpot_qa", "distractor", split="validation")
+    if counts.get("hotpotqa"):
+        for i in pick(hotpot, counts["hotpotqa"]):
+            item = hotpot[i]
+            rows.append({"task": "hotpotqa", "id": item["id"], "document": _hotpot_document(item),
+                         "question": item["question"] + SHORT, "gold": item["answer"],
+                         "grade": "short"})
+    if counts.get("squad"):
+        squad = load_dataset("rajpurkar/squad", split="validation")
+        for i in pick(squad, counts["squad"]):
+            item = squad[i]
+            rows.append({"task": "squad", "id": item["id"], "document": item["context"],
+                         "question": item["question"] + SHORT,
+                         "gold": item["answers"]["text"][0],
+                         "golds": list(item["answers"]["text"]), "grade": "short"})
+    if counts.get("boolq"):
+        boolq = load_dataset("google/boolq", split="validation")
+        for i in pick(boolq, counts["boolq"]):
+            item = boolq[i]
+            question = item["question"].strip().capitalize().rstrip("?") + "?"
+            rows.append({"task": "boolq", "id": f"boolq-{i}", "document": item["passage"],
+                         "question": question + YESNO,
+                         "gold": "yes" if item["answer"] else "no", "grade": "yesno"})
+    for task, (name, config, split) in (("race", ("ehovy/race", "high", "test")),
+                                        ("quality", ("emozilla/quality", None, "validation"))):
+        if not counts.get(task):
+            continue
+        data = load_dataset(name, config, split=split) if config else load_dataset(name,
+                                                                                    split=split)
+        for i in pick(data, counts[task]):
+            item = data[i]
+            options = _options(item["options"])
+            answer = item["answer"]
+            gold = answer if isinstance(answer, str) and answer.isalpha() else LETTERS[int(answer)]
+            listed = "\n".join(f"{LETTERS[k]}) {text}" for k, text in enumerate(options))
+            rows.append({"task": task, "id": item.get("example_id", f"{task}-{i}"),
+                         "document": item["article"],
+                         "question": f"{item['question']}\n\n{listed}\n\n{CHOICE.strip()}",
+                         "gold": gold, "letters": LETTERS[:len(options)], "grade": "choice"})
+    long_tasks = [(task, int(task[4:-1]) * 1024) for task in ("long16k", "long32k")
+                  if counts.get(task)]
+    if long_tasks:
+        filler = "".join(load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1",
+                                      split="test")["text"])
+        for task, tokens in long_tasks:
+            for i in pick(hotpot, counts[task]):
+                item = hotpot[i]
+                evidence = _hotpot_document(item)
+                budget = max(0, tokens * 4 - len(evidence))  # about four characters a token
+                start = rng.randrange(0, max(1, len(filler) - budget))
+                padding = filler[start:start + budget]
+                cut = rng.randrange(0, max(1, len(padding)))
+                cut = padding.rfind("\n", 0, cut) + 1
+                document = padding[:cut] + "\n\n" + evidence + "\n\n" + padding[cut:]
+                rows.append({"task": task, "id": f"{task}-{item['id']}", "document": document,
+                             "question": item["question"] + SHORT, "gold": item["answer"],
+                             "grade": "short", "evidence_at": round(cut / max(1, budget), 3)})
+    return rows
+
+
+def _grade(row, text):
+    from speculative_encoding import prompts as P
+
+    reply = text.strip()
+    if row["grade"] == "short":
+        golds = row.get("golds") or [row["gold"]]
+        em = max(float(P.normalize_text(reply) == P.normalize_text(g)) for g in golds)
+        f1 = max(P.token_f1(reply, g) for g in golds)
+        return {"correct": bool(em or f1 >= 0.5), "em": em, "f1": round(f1, 4)}
+    if row["grade"] == "yesno":
+        words = P.normalize_text(reply).split()
+        return {"correct": bool(words) and words[0] == row["gold"]}
+    import re
+
+    match = re.search(rf"\b([{row['letters']}])\b", reply.replace("*", ""))
+    return {"correct": bool(match) and match.group(1) == row["gold"],
+            "parsed": match.group(1) if match else None}
+
+
+def _mcnemar(b: int, c: int) -> float:
+    """Exact two-sided McNemar p-value for b and c discordant pairs."""
+
+    import math
+
+    n = b + c
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, k) for k in range(0, min(b, c) + 1)) / 2 ** n
+    return min(1.0, 2 * tail)
+
+
+def _summary(results):
+    tasks = {}
+    for result in results:
+        if result.get("skipped"):
+            tasks.setdefault(result["task"], {"skipped": 0})["skipped"] = (
+                tasks.get(result["task"], {}).get("skipped", 0) + 1)
+            continue
+        t = tasks.setdefault(result["task"], {"skipped": 0})
+        for key in ("n", "translated", "native", "both", "only_native", "only_translated"):
+            t.setdefault(key, 0)
+        tr, na = result["translated"]["correct"], result["native"]["correct"]
+        t["n"] += 1
+        t["translated"] += tr
+        t["native"] += na
+        t["both"] += tr and na
+        t["only_native"] += na and not tr
+        t["only_translated"] += tr and not na
+        if "f1" in result["translated"]:
+            t["translated_f1"] = t.get("translated_f1", 0.0) + result["translated"]["f1"]
+            t["native_f1"] = t.get("native_f1", 0.0) + result["native"]["f1"]
+    for t in tasks.values():
+        if not t.get("n"):
+            continue
+        for arm in ("translated_f1", "native_f1"):
+            if arm in t:
+                t[arm] = round(t[arm] / t["n"], 4)
+        t["translated_acc"] = round(t["translated"] / t["n"], 4)
+        t["native_acc"] = round(t["native"] / t["n"], 4)
+        t["retention"] = round(t["translated"] / max(1, t["native"]), 4)
+        t["mcnemar_p"] = round(_mcnemar(t["only_native"], t["only_translated"]), 4)
+    return tasks
+
+
+@app.function(image=image, gpu=GPU, volumes=VOLUMES, secrets=SECRETS, timeout=4 * 60 * 60,
+              memory=196608, max_containers=3)
+def suite_receiver(run: str, receiver: str, state_file: str, counts: dict,
+                   seed: int = 2026) -> str:
+    """The suite for one receiver: per-question results appended to
+    ``/runs/<run>/suite-<state>-<receiver>.jsonl`` (committed as it goes, so a stopped run
+    keeps what it answered) and the summary returned."""
+
+    import os
+
+    import torch
+
+    os.environ.setdefault("UT_BF16_CACHE_TOLERANCE", "6e-2")  # see qa_receiver
+    started = time.perf_counter()
+    enc, level, step = _encoder(run, receiver, state_file)
+    enc.chunk = 8192  # translator tokens per call: bounded memory beside Inkling at 32k
+    rows = _suite_rows(counts, seed)
+    path = Path(f"/runs/{run}/suite-{_tag(state_file)}-{receiver}.jsonl")
+    done = set()
+    if path.exists():
+        done = {json.loads(line)["id"] for line in path.read_text().splitlines()}
+    results = [json.loads(line) for line in path.read_text().splitlines()] if done else []
+    with open(path, "a") as handle:
+        for index, row in enumerate(rows):
+            if row["id"] in done:
+                continue
+            max_tokens = {"short": 32, "yesno": 8, "choice": 8}[row["grade"]]
+            record = {"task": row["task"], "id": row["id"], "gold": row["gold"]}
+            try:
+                question = enc.question(row["question"], max_tokens=max_tokens)
+                doc = enc.encode(row["document"], questions=[question])
+                record["doc_tokens"] = doc.full.doc_tokens
+                for arm, native in (("translated", False), ("native", True)):
+                    text = enc.answer_hf(doc.full, [question], native=native)[0]["text"]
+                    record[arm] = {"reply": text.strip()[:200], **_grade(row, text)}
+                del doc
+            except torch.OutOfMemoryError as error:
+                record["skipped"] = f"OOM: {str(error)[:120]}"
+                torch.cuda.empty_cache()
+            results.append(record)
+            handle.write(json.dumps(record) + "\n")
+            if index % 40 == 39:
+                handle.flush()
+                runs.commit()
+    runs.commit()
+    report = {"job": "suite", "run": run, "receiver": receiver, "state": _tag(state_file),
+              "level": level, "hybrid": enc.hybrid, "tasks": _summary(results),
+              "seconds": round(time.perf_counter() - started, 1)}
+    text = _plain(report)
+    Path(f"/runs/{run}/suite-{_tag(state_file)}-{receiver}.json").write_text(text)
+    runs.commit()
+    return text
 
 
 @app.function(image=image, gpu=GPU, volumes=VOLUMES, secrets=SECRETS, timeout=60 * 60,
@@ -315,6 +557,28 @@ def qa(run: str, receivers: str = "ministral3-8b,qwen3-14b", count: int = 100,
     for receiver, text in zip(names, qa_receiver.starmap(
             [(run, receiver, count, 1234, state_file) for receiver in names])):
         _save(f"eval-qa-{run}-{_tag(state_file)}-{receiver}.json", text)
+
+
+@app.local_entrypoint()
+def suite(run: str = "ink-s2", state_file: str = "state-step1500.pt",
+          receivers: str = "ministral3-8b,qwen3-14b,qwen35-9b,gemma3-12b,ministral3-14b,gemma4-12b",
+          tasks: str = ""):
+    """``tasks``: ``name=count,...`` to override ``SUITE`` (e.g. a quick ``squad=5,boolq=5``)."""
+
+    counts = dict(SUITE)
+    if tasks:
+        counts = {name: int(count) for name, count in
+                  (item.split("=") for item in tasks.split(","))}
+    names = receivers.split(",")
+    for receiver, text in zip(names, suite_receiver.starmap(
+            [(run, receiver, state_file, counts) for receiver in names])):
+        _save(f"suite-{run}-{_tag(state_file)}-{receiver}.json", text)
+
+
+@app.local_entrypoint()
+def preview(tasks: str = "hotpotqa=1,squad=1,boolq=2,race=2,quality=2,long16k=1,long32k=1"):
+    counts = {name: int(count) for name, count in (item.split("=") for item in tasks.split(","))}
+    print(suite_preview.remote(counts))
 
 
 @app.local_entrypoint()
