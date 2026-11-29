@@ -133,6 +133,41 @@ answers = answer_vllm("encoded/", max_model_len=40960)          # vLLM in a subp
 - **Prefix algebra.** `prefix_ops` concatenates separately encoded documents, extends a
   served prefix with native tokens and truncates.
 
+## Adding a source after training: Inkling 2 Mini
+
+`thinkingmachines/Inkling-2-Mini` joins the released translator as an eighth **source**, without
+retraining it: only its own encoder gains, input maps and per-stream states (86.9M parameters,
+about 4% of the translator) were trained, against two frozen receivers (Ministral 3 8B, Qwen3
+14B), with every shared block, receiver head and base model frozen.
+
+- Inkling is a looped hybrid (layers 6-17 run three times: 48 layer visits from 24 modules,
+  block attention residuals instead of one residual stream), so it is a source only.
+  `looped.LoopedSource` reads its 49 streams (embedding + every visit) and prefills in chunks
+  through its own cache. `models.CATALOG["inkling2-mini"]` loads it.
+- `checkpoints.add_source` / `load_source_state` add a new source to any checkpoint;
+  `training` holds the two stages (per-head K/V fit, then KL to the native cache).
+- `scripts/train_inkling.py` (data, 2-GPU training on Modal), `scripts/eval_inkling.py`
+  (paired evaluation through `SpeculativeEncoder`), `tests/test_looped.py`,
+  `tests/test_training.py`.
+
+Retention (receiver accuracy from Inkling's translated cache / from the document itself; strict
+grading, paired, step 1500; HotpotQA + SQuAD validation, BoolQ, RACE, QuALITY, 16k-token
+HotpotQA):
+
+| Receiver | trained against | retention |
+|---|---|---|
+| Ministral 3 8B | yes | 95% |
+| Qwen3 14B | yes | 94% |
+| Qwen3.5 9B | no | 95% |
+| Gemma 3 12B | no | 90% |
+| Gemma 4 12B | no | 89% |
+| Ministral 3 14B | no | 87% |
+
+Pooled: 92.5% (1,690 / 1,827). The released 128x compressor works on Inkling's translated
+cache unchanged (QuALITY, ~5.6k tokens kept as ~44: 87-91% of the full translated cache). Not
+measured: documents past 16k tokens; speed (on an RTX PRO 6000 with Hugging Face prefill,
+translation did not beat an 8B receiver reading 8k-32k tokens itself).
+
 ## Smaller GPUs
 
 - The source model stays on the CPU except during its prefill.

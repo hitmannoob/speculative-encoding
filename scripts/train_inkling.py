@@ -472,7 +472,44 @@ def train_run(name: str, stage: int = 1, steps: int = 17000, targets: str = ",".
     return json.dumps(final)
 
 
+@app.function(image=image, volumes={"/runs": runs}, timeout=15 * 60, cpu=2, memory=8192)
+def export_weights(run: str = "ink-s2", state_file: str = "state-step1500.pt",
+                   name: str = "inkling2-mini-source-step1500") -> str:
+    """The trained Inkling tensors alone, in bf16, in the split format's ``source-<model>.pt``
+    layout, with a manifest: what a user adds to the released checkpoint."""
+
+    import torch
+
+    saved = torch.load(Path("/runs") / run / state_file, map_location="cpu")
+    state = {key: value.to(torch.bfloat16) for key, value in saved.get("source", saved).items()}
+    out = Path("/runs") / run / "export"
+    out.mkdir(exist_ok=True)
+    torch.save(state, out / f"{name}.pt")
+    manifest = {
+        "model": LOOPED, "hf_id": "thinkingmachines/Inkling-2-Mini",
+        "revision": "c9d028302cd0f035fdf8e7e91f089a4ce94d2195",
+        "streams": int(next(v for k, v in state.items() if ".states." in k).shape[0]),
+        "translator": "RampPublic/speculative-encoding translator/ (PAPER7_D8_KLONLY_SEED1)",
+        "trained_from": {"run": run, "state": state_file, "step": saved.get("step"),
+                         "stage": saved.get("stage")},
+        "recipe": "stage 1 (K/V fit) 3000 steps lr 3e-4 cosine over 17k; stage 2 (KL) 1500 "
+                  "steps lr 1e-5; receivers ministral3-8b + qwen3-14b; shared blocks frozen",
+        "parameters": sum(v.numel() for v in state.values()),
+        "dtype": "bfloat16",
+        "usage": "checkpoints.add_source(translator, 'inkling2-mini', SourceGeometry(49, 2304)); "
+                 "checkpoints.load_source_state(translator, 'inkling2-mini', torch.load(path))",
+    }
+    (out / f"{name}.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    runs.commit()
+    return json.dumps({**manifest, "bytes": (out / f"{name}.pt").stat().st_size})
+
+
 # ---- Entrypoints -------------------------------------------------------------------------------
+
+@app.local_entrypoint()
+def export():
+    print(export_weights.remote())
+
 
 @app.local_entrypoint()
 def prepare(train_rows: int = 30000, eval_rows: int = 60):
