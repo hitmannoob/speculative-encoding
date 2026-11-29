@@ -272,7 +272,8 @@ def source_rows_host(interface, header_ids, doc_ids, device):
     if hasattr(interface, "source_rows_host"):
         return interface.source_rows_host(header_ids, doc_ids, device)
     device = torch.device(device)
-    ids = torch.tensor(list(header_ids) + list(doc_ids), device=device)
+    # The model may sit on another GPU than ``device`` (where the rows go): ids live with it.
+    ids = torch.tensor(list(header_ids) + list(doc_ids), device=interface.device)
     tokens, streams, width = int(ids.numel()), len(interface.layers) + 1, interface.width
     count = tokens * streams * width
     host = pinned("rows", count, interface.dtype, device.type == "cuda")[:count]
@@ -312,8 +313,9 @@ def source_rows_host(interface, header_ids, doc_ids, device):
     finally:
         for hook in hooks:
             hook.remove()
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
+    # The host copies run on the model's GPU.
+    if interface.device.type == "cuda":
+        torch.cuda.synchronize(interface.device)
     return HostRows(host, len(header_ids), device)
 
 

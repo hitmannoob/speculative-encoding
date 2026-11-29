@@ -403,13 +403,16 @@ def load_source_state(translator: UnifiedTranslator, key: str, state: dict) -> N
 
 
 def add_target(translator: UnifiedTranslator, key: str, geometry: TargetGeometry, *,
-               state_init: str = "mean", seed: int = 0) -> None:
+               state_init: str = "mean", references: dict | None = None,
+               seed: int = 0) -> None:
     """Register ``key`` as a target of ``translator`` with a fresh output head (``UnifiedHead``:
     its own embedding projection, per-stream state, depth readout and one output map per
     target stream). ``state_init="mean"`` starts its per-stream state at the mean of the
     checkpoint's heads' states (every head has ``decoder_streams`` states when the decoder
     runs a fixed stream count), so the shared decoder first reads it like an average
-    target; ``"random"`` keeps ``UnifiedHead``'s initialization."""
+    target; ``"random"`` keeps ``UnifiedHead``'s initialization. ``references``:
+    ``{model: state}`` to average instead (``checkpoint_head_states``, for a translator
+    loaded without its targets)."""
 
     from speculative_encoding.translator.model import UnifiedHead
 
@@ -422,8 +425,10 @@ def add_target(translator: UnifiedTranslator, key: str, geometry: TargetGeometry
         head = UnifiedHead(geometry, translator.config)
     head = head.to(device=reference.device, dtype=reference.dtype)
     if state_init == "mean":
-        states = [other.state.detach() for other in translator.heads.values()
-                  if other.state.shape == head.state.shape]
+        pool = ([other.state.detach() for other in translator.heads.values()]
+                if references is None else [v.to(reference.device) for v in references.values()])
+        states = [state.to(head.state.dtype) for state in pool
+                  if state.shape == head.state.shape]
         if not states:
             raise ValueError("state_init='mean' needs heads with the same stream count; "
                              "use 'random'")
@@ -433,6 +438,27 @@ def add_target(translator: UnifiedTranslator, key: str, geometry: TargetGeometry
         raise ValueError(f"state_init: mean or random, not {state_init!r}")
     translator.heads[name] = head
     translator.targets[key] = geometry
+
+
+def checkpoint_head_states(folder) -> dict[str, torch.Tensor]:
+    """The per-stream ``state`` of every target head whose file is in a milestone or split
+    folder (the adapters downloaded so far), through mmap."""
+
+    folder = Path(folder)
+    kind = checkpoint_format(folder)
+    states = {}
+    if kind == "milestone":
+        for path in sorted(folder.glob("adapter-*.pt")):
+            states[path.stem[len("adapter-"):]] = _torch_load(path, "cpu")["state"].float().clone()
+    elif kind == "split":
+        manifest = json.loads((folder / "manifest.json").read_text())
+        for model, name in manifest["files"]["targets"].items():
+            if (folder / name).exists():
+                table = _torch_load(folder / name, "cpu")
+                states[model] = table[f"heads.{_key(model)}.state"].float().clone()
+    else:
+        raise ValueError(f"{folder}: checkpoint_head_states reads milestone or split folders")
+    return states
 
 
 def target_state(translator: UnifiedTranslator, key: str) -> dict:

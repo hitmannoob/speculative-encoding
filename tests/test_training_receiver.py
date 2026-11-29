@@ -92,3 +92,19 @@ def test_stage2_reduces_the_kl(setup):
     losses = fit(setup, 2, 20, 3e-3)
     print("\nstage 2", [round(x, 4) for x in losses[::4]], round(losses[-1], 4))
     assert losses[-1] < 0.7 * losses[0], losses
+
+
+def test_add_target_mean_from_checkpoint_states(tmp_path):
+    config = UnifiedConfig(width=32, heads=4, ffn=64, experts=4, top_k=2, encoder_blocks=1,
+                           decoder_blocks=1, window=4, decoder_streams=3)
+    full = UnifiedTranslator({"a": {"layers": 4, "width": 16}, "b": {"layers": 6, "width": 16}},
+                             source_geometries={"s": {"streams": 5, "width": 16}}, config=config)
+    checkpoints.write_split(full, tmp_path, dtype=None)
+    references = checkpoints.checkpoint_head_states(tmp_path)
+    assert sorted(references) == ["a", "b"] and tuple(references["a"].shape) == (3, 32)
+    bare = checkpoints.load_checkpoint(tmp_path, sources=["s"], targets=[])
+    with pytest.raises(ValueError):
+        checkpoints.add_target(bare, "new", checkpoints.TargetGeometry(7, 16))
+    checkpoints.add_target(bare, "new", checkpoints.TargetGeometry(7, 16), references=references)
+    torch.testing.assert_close(bare.head("new").state,
+                               (references["a"] + references["b"]) / 2)

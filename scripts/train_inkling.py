@@ -425,8 +425,9 @@ class ReceiverTrainer(Trainer):
             AutoTokenizer.from_pretrained(INKLING_DIR))
         folder = checkpoints.resolve(self.targets[0], self.targets[-1]).checkpoint
         translator = checkpoints.load_checkpoint(folder, sources=self.targets, targets=[])
+        references = checkpoints.checkpoint_head_states(folder)
         checkpoints.add_target(translator, LOOPED, self.receiver.target_geometry(),
-                               state_init="mean")
+                               state_init="mean", references=references)
         if init_state is not None:
             checkpoints.load_target_state(translator, LOOPED, init_state)
         self.translator = translator.to(self.device).eval()
