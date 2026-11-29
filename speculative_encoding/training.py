@@ -15,9 +15,12 @@ every base model stay frozen. Each step reads one document:
 With several targets in a step, ``balanced_gradient`` rescales each target's gradient to the
 mean gradient norm before averaging (eq. 9, GradNorm-style), then the result is clipped.
 
-Targets must be full-attention decoders (``ModelInterface.all_full_attention``): their
-cache is exactly ``write_prefix``'s keys and values. Sliding-window and linear-attention
-targets need the hybrid writer's state losses and are not supported here yet.
+Targets: full-attention decoders (``ModelInterface.all_full_attention``), whose cache is
+exactly ``write_prefix``'s keys and values, and looped decoders
+(``looped_target.LoopedTarget``), whose target streams are every visit's attention inputs and
+whose cache is compared visit by visit (a sliding-window visit over the tokens its cache keeps).
+Sliding-window and linear-attention ``ModelInterface`` targets need the hybrid writer's state
+losses and are not supported here yet.
 """
 
 from __future__ import annotations
@@ -35,6 +38,20 @@ from speculative_encoding.translator.model import UnifiedBlock, _key
 
 
 # ---- Parameters --------------------------------------------------------------------------------
+
+def target_parameters(translator, target: str) -> list[torch.nn.Parameter]:
+    return list(translator.heads[_key(target)].parameters())
+
+
+def freeze_all_but_target(translator, target: str) -> list[torch.nn.Parameter]:
+    """Freeze every translator weight except ``target``'s head; returns its parameters."""
+
+    translator.requires_grad_(False)
+    trainable = target_parameters(translator, target)
+    for parameter in trainable:
+        parameter.requires_grad_(True)
+    return trainable
+
 
 def source_parameters(translator, source: str) -> list[torch.nn.Parameter]:
     name = _key(source)
@@ -84,7 +101,7 @@ class Prepared:
     header_ids: list
     doc_ids: torch.Tensor
     header_cache: object
-    native_kv: dict | None = None  # stage 1: {layer: (keys, values)} of the document tokens
+    native_kv: dict | None = None  # stage 1: {layer or visit: (keys, values)}, document tokens
     continuation_ids: torch.Tensor | None = None  # stage 2: after_ids + answer ids
     answer_start: int = 0  # index in continuation_ids of the first answer token
     native_logprobs: torch.Tensor | None = None  # stage 2: [answer tokens, vocab]
@@ -95,8 +112,10 @@ def prepare(interface, sample, source_rows, device, *, stage: int) -> Prepared:
     """``sample``: ``prompts.make_sample`` for this target; ``source_rows``: the source's
     rows of ``sample.source.doc_ids`` ``[tokens, streams, width]`` on ``device``."""
 
-    if not interface.all_full_attention:
-        raise NotImplementedError(f"{interface.name}: only full-attention targets train here")
+    looped = hasattr(interface, "target_streams")
+    if not (looped or interface.all_full_attention):
+        raise NotImplementedError(f"{interface.name}: only full-attention or looped targets "
+                                  "train here")
     header = list(sample.target.header_ids)
     doc_ids = torch.tensor(sample.target.doc_ids, device=device)
     doc = se_prompts.document_tensors(sample, source_rows, interface, device)
@@ -106,6 +125,15 @@ def prepare(interface, sample, source_rows, device, *, stage: int) -> Prepared:
     if stage == 1:
         native = interface.native_prefix(torch.tensor(header + sample.target.doc_ids,
                                                       device=device))
+        if looped:
+            # The document is the last ``tokens`` positions; a sliding-window visit keeps fewer.
+            prepared.native_kv = {}
+            for visit, layer in enumerate(interface.visits):
+                cached = native.layers[layer + interface._cache_offset(visit)]
+                keep = min(tokens, cached.keys.shape[2])
+                prepared.native_kv[visit] = (cached.keys[0, :, -keep:].float(),
+                                             cached.values[0, :, -keep:].float())
+            return prepared
         prepared.native_kv = {
             layer: (native.layers[layer].keys[0, :, start:start + tokens].float(),
                     native.layers[layer].values[0, :, start:start + tokens].float())
@@ -142,11 +170,14 @@ def kv_loss(interface, prepared: Prepared, hidden: torch.Tensor) -> torch.Tensor
     """Eq. 7: per-entry squared error of the translated keys and values, each KV head's
     error divided by its native mean square, averaged over layers, heads and tokens."""
 
+    options = {"tail": 0} if hasattr(interface, "target_streams") else {}
     _, calls = interface.write_prefix(prepared.doc_ids, hidden, prepared.header_cache,
-                                      prepared.doc.target_positions, capture=True)
+                                      prepared.doc.target_positions, capture=True, **options)
     terms = []
     for layer, (native_keys, native_values) in prepared.native_kv.items():
         keys, values = calls[layer]
+        keep = native_keys.shape[1]
+        keys, values = keys[..., -keep:, :], values[..., -keep:, :]
         for got, want in ((keys[0].float(), native_keys), (values[0].float(), native_values)):
             scale = want.square().mean(dim=(1, 2), keepdim=True).clamp_min(1e-8)  # per head
             terms.append(((got - want).square() / scale).mean())
@@ -201,5 +232,6 @@ def learning_rate(step: int, *, base: float, warmup: int, steps: int, schedule: 
 
 
 __all__ = ["Prepared", "balanced_gradient", "checkpoint_blocks", "freeze_all_but_source",
+           "freeze_all_but_target", "target_parameters",
            "kl_loss", "kv_loss", "learning_rate", "loss_for", "prepare", "source_parameters",
            "translate"]

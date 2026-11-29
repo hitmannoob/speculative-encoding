@@ -202,12 +202,52 @@ class LoopedTarget(LoopedSource):
 
     @torch.no_grad()
     def native_prefix(self, ids, positions=None):
+        """The native cache of ``ids``, read in chunks of ``self.chunk`` tokens (eager
+        attention materializes a [heads, tokens, keys] score tensor per visit)."""
+
         cache = self.new_cache()
-        if ids.numel():
-            kwargs = {} if positions is None else {"position_ids": positions.reshape(1, -1)}
-            self.decoder(input_ids=ids.reshape(1, -1).to(self.device), cache=cache,
-                         use_cache=True, **kwargs)
+        ids = ids.reshape(-1).to(self.device)
+        if positions is None:
+            positions = torch.arange(ids.numel(), device=self.device)
+        for first in range(0, ids.numel(), self.chunk):
+            last = min(ids.numel(), first + self.chunk)
+            self.decoder(input_ids=ids[first:last].view(1, -1),
+                         position_ids=positions[first:last].reshape(1, -1).to(self.device),
+                         cache=cache, use_cache=True)
         return cache
+
+    @torch.no_grad()
+    def hidden(self, ids):
+        """Final hidden states of a native read of ``ids`` (chunked, as ``native_prefix``)."""
+
+        cache = self.new_cache()
+        ids = ids.reshape(-1).to(self.device)
+        out = []
+        for first in range(0, ids.numel(), self.chunk):
+            last = min(ids.numel(), first + self.chunk)
+            out.append(self.forward(ids[first:last], torch.arange(first, last,
+                                                                  device=self.device), cache))
+        return torch.cat(out)
+
+    @torch.no_grad()
+    def greedy(self, cache, ids, position, *, max_new_tokens, eos_token_ids=()):
+        """Greedy decoding after ``cache`` (consumed): read ``ids`` from ``position``, then
+        generate up to ``max_new_tokens``."""
+
+        ids = ids.reshape(-1).to(self.device)
+        hidden = self.forward(ids, torch.arange(position, position + ids.numel(),
+                                                device=self.device), cache)[-1]
+        position += int(ids.numel())
+        stop, tokens = {int(t) for t in eos_token_ids}, []
+        while len(tokens) < max_new_tokens:
+            token = int(self.logits(hidden).argmax(-1))
+            tokens.append(token)
+            if token in stop:
+                break
+            hidden = self.forward(torch.tensor([token], device=self.device),
+                                  torch.tensor([position], device=self.device), cache)[-1]
+            position += 1
+        return tokens
 
     def forward(self, ids, positions, cache):
         output = self.decoder(input_ids=ids.reshape(1, -1).to(self.device),

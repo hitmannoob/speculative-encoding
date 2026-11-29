@@ -402,6 +402,55 @@ def load_source_state(translator: UnifiedTranslator, key: str, state: dict) -> N
             getattr(translator.encoder, part)[name].copy_(state[f"encoder.{part}.{name}"])
 
 
+def add_target(translator: UnifiedTranslator, key: str, geometry: TargetGeometry, *,
+               state_init: str = "mean", seed: int = 0) -> None:
+    """Register ``key`` as a target of ``translator`` with a fresh output head (``UnifiedHead``:
+    its own embedding projection, per-stream state, depth readout and one output map per
+    target stream). ``state_init="mean"`` starts its per-stream state at the mean of the
+    checkpoint's heads' states (every head has ``decoder_streams`` states when the decoder
+    runs a fixed stream count), so the shared decoder first reads it like an average
+    target; ``"random"`` keeps ``UnifiedHead``'s initialization."""
+
+    from speculative_encoding.translator.model import UnifiedHead
+
+    name = _key(key)
+    if name in translator.heads:
+        raise ValueError(f"{key} is already a target of this translator")
+    reference = next(translator.decoder.blocks.parameters())
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        head = UnifiedHead(geometry, translator.config)
+    head = head.to(device=reference.device, dtype=reference.dtype)
+    if state_init == "mean":
+        states = [other.state.detach() for other in translator.heads.values()
+                  if other.state.shape == head.state.shape]
+        if not states:
+            raise ValueError("state_init='mean' needs heads with the same stream count; "
+                             "use 'random'")
+        with torch.no_grad():
+            head.state.copy_(torch.stack(states).mean(0))
+    elif state_init != "random":
+        raise ValueError(f"state_init: mean or random, not {state_init!r}")
+    translator.heads[name] = head
+    translator.targets[key] = geometry
+
+
+def target_state(translator: UnifiedTranslator, key: str) -> dict:
+    """One target head's tensors, keyed as in the translator's state dict."""
+
+    name = _key(key)
+    return {f"heads.{name}.{part}": value.detach()
+            for part, value in translator.heads[name].state_dict().items()}
+
+
+def load_target_state(translator: UnifiedTranslator, key: str, state: dict) -> None:
+    _check_keys(state, set(target_state(translator, key)), f"target {key}")
+    name = _key(key)
+    prefix = f"heads.{name}."
+    translator.heads[name].load_state_dict(
+        {k[len(prefix):]: v for k, v in state.items()}, strict=True)
+
+
 # ---- Saving a translator -----------------------------------------------------------------------
 # Native checkpoint I/O: ``translator.pt`` plus ``meta.json``.
 
