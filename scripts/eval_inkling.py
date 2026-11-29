@@ -159,8 +159,13 @@ def _plain(report):
               memory=131072, max_containers=1)
 def qa_receiver(run: str, receiver: str, count: int = 100, seed: int = 1234,
                 state_file: str = "latest.pt") -> str:
+    import os
+
     from speculative_encoding import prompts as P
 
+    # The receiver's bf16 cache self-check tolerance: the paper jobs ran at 3e-2 (the library
+    # default is 2e-2); Gemma 3/4 measure 2.4e-2 on the RTX PRO 6000.
+    os.environ.setdefault("UT_BF16_CACHE_TOLERANCE", "3e-2")
     started = time.perf_counter()
     try:
         enc, level, step = _encoder(run, receiver, state_file)
@@ -201,7 +206,7 @@ def qa_receiver(run: str, receiver: str, count: int = 100, seed: int = 1234,
                                           4)}
     report["seconds"] = round(time.perf_counter() - started, 1)
     text = _plain(report)
-    Path(f"/runs/{run}/eval-qa-{receiver}.json").write_text(text)
+    Path(f"/runs/{run}/eval-qa-{_tag(state_file)}-{receiver}.json").write_text(text)
     runs.commit()
     return text
 
@@ -257,6 +262,12 @@ def speed_receiver(run: str, receiver: str = "ministral3-8b", lengths: str = "81
     return out
 
 
+def _tag(state_file: str) -> str:
+    """``latest`` / ``source-inkling2-mini-step1000`` / ``state-step1500``: which weights."""
+
+    return Path(state_file).stem
+
+
 def _save(name, text):
     out = HERE / "runs"
     out.mkdir(exist_ok=True)
@@ -269,7 +280,7 @@ def qa(run: str, receivers: str = "ministral3-8b,qwen3-14b", count: int = 100,
     names = receivers.split(",")
     for receiver, text in zip(names, qa_receiver.starmap(
             [(run, receiver, count, 1234, state_file) for receiver in names])):
-        _save(f"eval-qa-{run}-{receiver}.json", text)
+        _save(f"eval-qa-{run}-{_tag(state_file)}-{receiver}.json", text)
 
 
 @app.local_entrypoint()
