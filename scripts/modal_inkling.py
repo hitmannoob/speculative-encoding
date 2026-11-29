@@ -242,6 +242,31 @@ def hf_access() -> str:
     return _plain(report)
 
 
+@app.function(image=image, gpu=GPU, volumes=VOLUMES, secrets=SECRETS, timeout=60 * 60,
+              memory=131072)
+def inkling_target_check(tokens: int = 512, header: int = 16, continuation: int = 32,
+                         tails: str = "0,4,16") -> str:
+    """Inkling 2 Mini as a target: its cache written from its own attention inputs (bf16)
+    against its native cache and continuation (``LoopedTarget.target_check``)."""
+
+    import torch
+
+    from speculative_encoding import looped
+    from speculative_encoding.looped_target import LoopedTarget
+
+    started = time.perf_counter()
+    source = looped.load_looped(INKLING_DIR, None, device="cuda", name=LOOPED, check=False)
+    target = LoopedTarget(source.model, LOOPED, check=False)
+    report = {"job": "inkling_target_check", **_environment(),
+              "geometry": dataclasses.asdict(target.target_geometry())}
+    report["check"] = target.target_check(tokens=tokens, header=header,
+                                          continuation=continuation,
+                                          tails=tuple(int(t) for t in tails.split(",")))
+    report["gpu_peak_gb"] = _gb(torch.cuda.max_memory_allocated())
+    report["seconds"] = round(time.perf_counter() - started, 1)
+    return _plain(report)
+
+
 def _save(text: str) -> None:
     report = json.loads(text)
     out = HERE / "runs"
@@ -250,6 +275,11 @@ def _save(text: str) -> None:
     path.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
     print(f"saved {path}")
+
+
+@app.local_entrypoint()
+def run_target_check(tokens: int = 512):
+    _save(inkling_target_check.remote(tokens))
 
 
 @app.local_entrypoint()

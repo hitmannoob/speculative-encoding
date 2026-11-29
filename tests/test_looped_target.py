@@ -50,8 +50,9 @@ def test_cache_offsets_match_the_model(target):
 def test_writer_reproduces_keys_and_values(target):
     report = target.target_check(tokens=12, header=3, continuation=5, tails=(0, 4))
     print("\ntarget_check:", report)
+    assert report["noise"]["kv_max"] < 1e-4
     for tail, result in report["tails"].items():
-        assert result["kv"] < 1e-5, (tail, result)
+        assert result["kv_max"] < 1e-5, (tail, result)
         assert result["visits_captured"] == 10
         assert result["continuation_logits"] < 1.0
 

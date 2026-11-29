@@ -115,9 +115,11 @@ class LoopedTarget(LoopedSource):
                 attention._looped_visit = None
 
     @torch.no_grad()
-    def attention_inputs(self, ids) -> torch.Tensor:
+    def attention_inputs(self, ids, cache=None) -> torch.Tensor:
         """The model's own target streams for ``ids``: ``[tokens, 2 * visits, width]``, each
-        visit's key input then its value input, as the attention module receives them."""
+        visit's key input then its value input, as the attention module receives them.
+        ``cache``: run with it (filling it), so the streams and that cache come from one
+        forward."""
 
         ids = ids.reshape(1, -1).to(self.device)
         out = torch.empty((ids.shape[1], self.target_streams, self.width), dtype=self.dtype,
@@ -132,7 +134,10 @@ class LoopedTarget(LoopedSource):
             return None
 
         with self._visits(record):
-            self.decoder(input_ids=ids, use_cache=False)
+            if cache is None:
+                self.decoder(input_ids=ids, use_cache=False)
+            else:
+                self.decoder(input_ids=ids, cache=cache, use_cache=True)
         return out
 
     # -- the cache writer -------------------------------------------------------------------
@@ -213,43 +218,58 @@ class LoopedTarget(LoopedSource):
     # -- self check -------------------------------------------------------------------------
     @torch.no_grad()
     def target_check(self, tokens: int = 12, header: int = 3, continuation: int = 5,
-                   tails=(0, 4)):
-        """Write the document from the model's *own* target streams, then compare (a) every
-        visit's written keys and values with the native cache's and (b) the continuation's
-        logits with one native forward. (a) must be exact; (b) shows what the reset
-        convolution states cost, per ``tail``."""
+                     tails=(0, 4)):
+        """Write the document from the model's *own* target streams, captured in the same
+        forward that builds the native cache, then compare (a) every visit's written keys and
+        values with that cache's (exact up to recomputation noise) and (b) the
+        continuation's logits with the native continuation's (what the reset convolution
+        states cost, per ``tail``). ``noise`` is the same comparison between the native
+        cache and a native cache built in two pieces (header, then document): the
+        recomputation floor of this dtype."""
 
         def relative(actual, expected):
             expected = expected.float()
             return float((actual.float() - expected).norm() / expected.norm().clamp_min(1e-6))
 
+        layers = visit_layers(self.config)
         ids = self.probe_ids(header + tokens + continuation)
         doc = ids[header:header + tokens]
-        streams = self.attention_inputs(ids)[header:header + tokens]
-        native = self.native_prefix(ids[:header + tokens])
-        expected = self.logits(self.decoder(input_ids=ids.reshape(1, -1), use_cache=False)
-                               .last_hidden_state[0, header + tokens:])
-        report = {"visits": len(self.visits), "streams": self.target_streams, "tails": {}}
+        native = self.new_cache()
+        streams = self.attention_inputs(ids[:header + tokens], cache=native)[header:]
+        cont_positions = torch.arange(header + tokens, ids.numel(), device=self.device)
+        expected = self.logits(self.forward(ids[header + tokens:], cont_positions,
+                                            copy.deepcopy(native)))
+
+        def kv_errors(cache, written):
+            errors = []
+            for visit, layer in enumerate(layers):
+                got = cache.layers[layer + self._cache_offset(visit)]
+                want = native.layers[layer + self._cache_offset(visit)]
+                span = slice(header, header + written)
+                errors.append(max(relative(got.keys[0, :, span], want.keys[0, :, span]),
+                                  relative(got.values[0, :, span], want.values[0, :, span])))
+            return errors
+
+        split = self.native_prefix(ids[:header])
+        self.forward(doc, torch.arange(header, header + tokens, device=self.device), split)
+        noise = kv_errors(split, tokens)
+        report = {"visits": len(self.visits), "streams": self.target_streams,
+                  "noise": {"kv_max": max(noise), "kv_mean": sum(noise) / len(noise)},
+                  "tails": {}}
         positions = torch.arange(header, header + tokens, device=self.device)
         for tail in tails:
             cache, captured = self.write_prefix(doc, streams, self.native_prefix(ids[:header]),
                                                 positions, capture=True, tail=tail)
-            kv_error = 0.0
             written = tokens - min(tail, tokens - 1)
-            for visit, (keys, values) in captured.items():
-                layer = visit_layers(self.config)[visit]
-                offset = self._cache_offset(visit)
-                want = native.layers[layer + offset]
-                start = header
-                kv_error = max(kv_error,
-                               relative(keys[0], want.keys[0, :, start:start + written]),
-                               relative(values[0], want.values[0, :, start:start + written]))
-            got = self.logits(self.forward(ids[header + tokens:], torch.arange(
-                header + tokens, ids.numel(), device=self.device), cache))
-            report["tails"][tail] = {"kv": kv_error, "visits_captured": len(captured),
-                                     "continuation_logits": relative(got, expected),
-                                     "same_argmax": float((got.argmax(-1) == expected.argmax(-1))
-                                                          .float().mean())}
+            errors = kv_errors(cache, written)
+            worst = max(range(len(errors)), key=errors.__getitem__)
+            got = self.logits(self.forward(ids[header + tokens:], cont_positions, cache))
+            report["tails"][tail] = {
+                "kv_max": errors[worst], "kv_mean": sum(errors) / len(errors),
+                "worst_visit": f"{worst} (layer {layers[worst]})",
+                "visits_captured": len(captured),
+                "continuation_logits": relative(got, expected),
+                "same_argmax": float((got.argmax(-1) == expected.argmax(-1)).float().mean())}
         self.target_report = report
         return report
 
