@@ -63,7 +63,10 @@ vllm_image = (
         "cd /repo && uv run python -m speculative_encoding.serving.transformers_compat --install",
         "cd /repo && uv run python -m speculative_encoding.serving.transformers_compat --check")
     .env({"HF_HOME": "/hf", "TOKENIZERS_PARALLELISM": "false",
-          "VLLM_ENABLE_V1_MULTIPROCESSING": "0", "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1"})
+          "VLLM_ENABLE_V1_MULTIPROCESSING": "0", "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1",
+          # FlashInfer's sampler JIT-compiles a CUDA kernel and this slim image has no nvcc;
+          # vLLM's PyTorch sampler gives the same greedy tokens.
+          "VLLM_USE_FLASHINFER_SAMPLER": "0"})
     .add_local_file(HERE / "scripts" / "swarm_serve.py", "/repo/scripts/swarm_serve.py")
 )
 weights = modal.Volume.from_name("inkling-2-mini-weights")
@@ -315,11 +318,12 @@ def main(name: str = "swarm-1", receivers: str = "ministral3-8b,qwen3-14b",
 
 
 @app.local_entrypoint()
-def detached(name: str = "swarm-1", receivers: str = "ministral3-8b,qwen3-14b"):
+def detached(name: str = "swarm-1", receivers: str = "ministral3-8b,qwen3-14b",
+             skip_encode: bool = False):
     """One remote call (``orchestrate``), so ``modal run --detach`` keeps the whole test alive if
     this client disconnects: ``modal run --detach scripts/swarm_loadtest.py::detached``."""
 
-    print(orchestrate.remote(name, receivers))
+    print(orchestrate.remote(name, receivers, skip_encode=skip_encode))
 
 
 if __name__ == "__main__":
