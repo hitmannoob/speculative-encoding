@@ -1,7 +1,11 @@
 """Swarm load test: one reader (Inkling 2 Mini) hands long contexts to several agents. Is the
 translated handoff cheaper in GPU-seconds than handing over the text?
 
-    modal run --detach scripts/swarm_loadtest.py --name swarm-1
+    modal deploy scripts/swarm_loadtest.py
+    python scripts/swarm_loadtest.py swarm-1            # spawns ``orchestrate``; returns at once
+
+Long runs go through the deployed app's ``orchestrate`` (spawned server side), so a dropped
+local client cannot cancel them; results land in ``/runs/swarm/<name>/summary.json``.
 
 Workload: documents of 8k, 16k and 32k tokens (WikiText filler with several HotpotQA evidence
 sets placed at random), each with one question per evidence set, for each receiver agent.
@@ -263,6 +267,30 @@ def summarize(encode: dict, served: dict) -> dict:
     return out
 
 
+@app.function(image=encode_image, volumes=VOLUMES, timeout=8 * 60 * 60, cpu=2, memory=8192)
+def orchestrate(name: str, receivers: str = "ministral3-8b,qwen3-14b",
+                lengths: str = "8192,16384,32768", per_length: int = 4, questions: int = 4,
+                skip_encode: bool = False) -> str:
+    """The whole test server side: encode, then every receiver's serve in parallel, then the
+    summary, all written to ``/runs/swarm/<name>/``."""
+
+    folder = Path("/runs/swarm") / name
+    if skip_encode:
+        encode = json.loads((folder / "encode.json").read_text())
+    else:
+        encode = json.loads(encode_workload.remote(name, lengths, per_length, questions,
+                                                   receivers))
+    names = receivers.split(",")
+    served = {r: json.loads(t) for r, t in zip(names, serve_receiver.starmap(
+        [(name, r) for r in names]))}
+    runs.reload()
+    summary = summarize(encode, served)
+    (folder / "serve.json").write_text(json.dumps(served, indent=2))
+    (folder / "summary.json").write_text(json.dumps(summary, indent=2))
+    runs.commit()
+    return json.dumps(summary, indent=2)
+
+
 @app.local_entrypoint()
 def main(name: str = "swarm-1", receivers: str = "ministral3-8b,qwen3-14b",
          lengths: str = "8192,16384,32768", per_length: int = 4, questions: int = 4,
@@ -284,3 +312,21 @@ def main(name: str = "swarm-1", receivers: str = "ministral3-8b,qwen3-14b",
     summary = summarize(encode, served)
     (out / f"{name}-summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
+
+
+@app.local_entrypoint()
+def detached(name: str = "swarm-1", receivers: str = "ministral3-8b,qwen3-14b"):
+    """One remote call (``orchestrate``), so ``modal run --detach`` keeps the whole test alive if
+    this client disconnects: ``modal run --detach scripts/swarm_loadtest.py::detached``."""
+
+    print(orchestrate.remote(name, receivers))
+
+
+if __name__ == "__main__":
+    import sys
+
+    run_name = sys.argv[1] if len(sys.argv) > 1 else "swarm-1"
+    extra = dict(arg.split("=", 1) for arg in sys.argv[2:])
+    call = modal.Function.from_name("speculative-encoding-swarm", "orchestrate").spawn(
+        run_name, **extra)
+    print(f"spawned orchestrate({run_name!r}): {call.object_id}")
