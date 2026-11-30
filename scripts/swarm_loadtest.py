@@ -137,10 +137,9 @@ def encode_workload(name: str, lengths: str = "8192,16384,32768", per_length: in
     state = torch.load(Path("/runs") / inkling_state, map_location="cpu")
     state = state.get("source", state)
     receivers = receivers.split(",")
+    ratio_list = [float(r) for r in ratios.split(",") if r]
     report = {"name": name, "documents": {}, "receivers": {}, "ratios": ratio_list}
     compressor_paths = {}
-
-    ratio_list = [float(r) for r in ratios.split(",") if r]
 
     def translator_for(target):
         found = checkpoints.resolve("qwen3-14b", target, ratios=[128] if ratio_list else [])
