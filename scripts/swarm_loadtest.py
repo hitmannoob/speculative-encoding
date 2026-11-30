@@ -293,7 +293,7 @@ def summarize(encode: dict, served: dict) -> dict:
             sender = sum(encode["documents"][n]["sender_read_and_encode_s"] for n in names)
             q = g["questions"]
             row = {"doc_tokens": g["doc_tokens"], "documents": g["documents"], "questions": q,
-                   "sender_read_s_per_doc_not_charged": round(sender / g["documents"], 3)}
+                   "sender_read_s_per_doc_not_charged": round(sender / max(1, len(names)), 3)}
             for arm in g["arms"]:
                 a = g["arms"][arm]
                 seconds = a["seconds"]

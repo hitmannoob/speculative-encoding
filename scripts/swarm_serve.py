@@ -29,7 +29,8 @@ from pathlib import Path
 
 import torch
 
-FULL = re.compile(r"^(L\d+|W)-d?\d+$")
+# EncodedDocument.save names the full cache "<name>-full"; Encoded.save "<name>".
+FULL = re.compile(r"^(L\d+|W)-d?\d+(?:-full)?$")
 COMPRESSED = re.compile(r"^(L\d+|W)-d?\d+-q\d+-c(\d+)$")
 
 
