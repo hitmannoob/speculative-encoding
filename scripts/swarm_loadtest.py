@@ -116,7 +116,10 @@ def _documents(lengths, per_length, questions, seed):
               timeout=4 * 60 * 60, memory=262144)
 def encode_workload(name: str, lengths: str = "8192,16384,32768", per_length: int = 4,
                     questions: int = 4, receivers: str = "ministral3-8b,qwen3-14b",
-                    inkling_state: str = "ink-s2/state-step1500.pt", seed: int = 7) -> str:
+                    inkling_state: str = "ink-s2/state-step1500.pt", seed: int = 7,
+                    ratios: str = "") -> str:
+    """``ratios``: also save one query-compressed cache per question (the released 128x
+    compressor; another ratio reuses its weights with more slots), with its timings."""
     import os
 
     import torch
@@ -134,11 +137,17 @@ def encode_workload(name: str, lengths: str = "8192,16384,32768", per_length: in
     state = torch.load(Path("/runs") / inkling_state, map_location="cpu")
     state = state.get("source", state)
     receivers = receivers.split(",")
-    report = {"name": name, "documents": {}, "receivers": {}}
+    report = {"name": name, "documents": {}, "receivers": {}, "ratios": ratio_list}
+    compressor_paths = {}
+
+    ratio_list = [float(r) for r in ratios.split(",") if r]
 
     def translator_for(target):
-        folder = checkpoints.resolve("qwen3-14b", target).checkpoint
-        translator = checkpoints.load_checkpoint(folder, sources=[], targets=[target])
+        found = checkpoints.resolve("qwen3-14b", target, ratios=[128] if ratio_list else [])
+        compressor_paths[target] = found.compressors.get(128.0)
+        # The compressor reads the question through the receiver's own encoder input maps.
+        translator = checkpoints.load_checkpoint(
+            found.checkpoint, sources=[target] if ratio_list else [], targets=[target])
         checkpoints.add_source(translator, LOOPED, checkpoints.SourceGeometry(49, 2304))
         checkpoints.load_source_state(translator, LOOPED, state)
         return translator
@@ -171,8 +180,10 @@ def encode_workload(name: str, lengths: str = "8192,16384,32768", per_length: in
     device = torch.device("cuda:1")
     torch.cuda.set_device(device)
     for target in receivers:
-        enc = SpeculativeEncoder(translator_for(target), LOOPED, target, device=device, level=0,
-                                 load_source=False, models={LOOPED: (None, tokenizer)})
+        translator = translator_for(target)
+        enc = SpeculativeEncoder(translator, LOOPED, target, device=device, level=0,
+                                 load_source=False, models={LOOPED: (None, tokenizer)},
+                                 compressors={r: compressor_paths[target] for r in ratio_list})
         enc.chunk = 8192
         level = "0"
         for lv, compiled in LEVELS:
@@ -213,8 +224,23 @@ def encode_workload(name: str, lengths: str = "8192,16384,32768", per_length: in
                 del cache, states, doc
             timings[doc_name] = {"target_tokens": len(sample.target.doc_ids),
                                  "translate_s": round(seconds, 3)}
-            encoded = enc.encode(memory=memory, questions=asked)
-            encoded.full.save(folder, doc_name)
+            encoded = enc.encode(memory=memory, questions=asked, ratios=ratio_list)
+            encoded.save(folder, doc_name)  # the full cache and one compressed cache per question
+            if ratio_list:
+                per = {}
+                for (_, ratio), item in encoded.compressed.items():
+                    t = item.meta["timings"]
+                    entry = per.setdefault(f"{ratio:g}", {"questions": 0, "slots": 0,
+                                                          "select_s": 0.0, "compress_s": 0.0,
+                                                          "write_s": 0.0})
+                    entry["questions"] += 1
+                    entry["slots"] += item.meta["slots"]
+                    entry["select_s"] += t["snap_s"]
+                    entry["compress_s"] += t["compress_s"]
+                    entry["write_s"] += t["cartridge_write_s"]
+                timings[doc_name]["compressed"] = {
+                    r: {k: round(v, 4) if isinstance(v, float) else v for k, v in e.items()}
+                    for r, e in per.items()}
             print(json.dumps({target: {doc_name: timings[doc_name]}}), flush=True)
         report["receivers"][target] = {"level": level, "documents": timings}
         enc.release()
@@ -245,35 +271,57 @@ def serve_receiver(name: str, receiver: str, max_model_len: int = 40960) -> str:
 
 
 def summarize(encode: dict, served: dict) -> dict:
-    """GPU-seconds per handoff: text = vLLM time / documents; translated = translate time
-    (receiver side) + vLLM time / documents. The sender's read is reported, not charged."""
+    """Per receiver and length, per **question handoff** (one agent taking over one document
+    to answer one question):
+
+    * text: vLLM time / questions;
+    * translated: (translate time + vLLM time) / questions (the full cache serves every
+      question of a document);
+    * compressed: (translate time, shared by a document's questions, + per-question
+      selection, compressor and slot write + vLLM time) / questions.
+
+    ``kv_tokens_per_session``: prompt tokens a session holds in the KV cache;
+    ``sessions_per_gpu``: the receiver's vLLM KV capacity / that. The sender's read is reported,
+    not charged."""
 
     out = {}
     for receiver, serve in served.items():
         timings = encode["receivers"][receiver]["documents"]
+        capacity = serve.get("kv_capacity_tokens")
         for group, g in serve["groups"].items():
             names = [n for n in timings if n.startswith(group + "-")]
             translate = sum(timings[n]["translate_s"] for n in names)
             sender = sum(encode["documents"][n]["sender_read_and_encode_s"] for n in names)
-            docs = g["documents"]
-            text_per = g["text_seconds"] / docs
-            translated_per = (translate + g["translated_seconds"]) / docs
-            out.setdefault(receiver, {})[group] = {
-                "doc_tokens": g["doc_tokens"], "documents": docs, "questions": g["questions"],
-                "text_gpu_s_per_handoff": round(text_per, 3),
-                "translated_gpu_s_per_handoff": round(translated_per, 3),
-                "of_which_translate_s": round(translate / docs, 3),
-                "of_which_vllm_s": round(g["translated_seconds"] / docs, 3),
-                "translated_vs_text": round(translated_per / max(text_per, 1e-9), 2),
-                "text_correct": g["text_correct"], "translated_correct": g["translated_correct"],
-                "sender_read_s_per_doc_not_charged": round(sender / docs, 3)}
+            q = g["questions"]
+            row = {"doc_tokens": g["doc_tokens"], "documents": g["documents"], "questions": q,
+                   "sender_read_s_per_doc_not_charged": round(sender / g["documents"], 3)}
+            for arm in g["arms"]:
+                a = g["arms"][arm]
+                seconds = a["seconds"]
+                if arm == "translated":
+                    seconds += translate
+                elif arm.startswith("c"):
+                    ratio = arm[1:]
+                    extra = sum(sum(timings[n]["compressed"][ratio][k] for k in
+                                    ("select_s", "compress_s", "write_s")) for n in names)
+                    seconds += translate + extra
+                per = seconds / max(1, a["questions"])
+                row[arm] = {"gpu_s_per_question": round(per, 4), "correct": a["correct"],
+                            "questions": a["questions"],
+                            "kv_tokens_per_session": a["kv_tokens_per_session"],
+                            "sessions_per_gpu": (int(capacity // a["kv_tokens_per_session"])
+                                                 if capacity else None)}
+            text = row.get("text", {}).get("gpu_s_per_question")
+            for arm in g["arms"]:
+                if text and arm != "text":
+                    row[arm]["vs_text"] = round(row[arm]["gpu_s_per_question"] / text, 2)
+            out.setdefault(receiver, {})[group] = row
     return out
-
 
 @app.function(image=encode_image, volumes=VOLUMES, timeout=8 * 60 * 60, cpu=2, memory=8192)
 def orchestrate(name: str, receivers: str = "ministral3-8b,qwen3-14b",
                 lengths: str = "8192,16384,32768", per_length: int = 4, questions: int = 4,
-                skip_encode: bool = False) -> str:
+                skip_encode: bool = False, ratios: str = "") -> str:
     """The whole test server side: encode, then every receiver's serve in parallel, then the
     summary, all written to ``/runs/swarm/<name>/``."""
 
@@ -282,7 +330,7 @@ def orchestrate(name: str, receivers: str = "ministral3-8b,qwen3-14b",
         encode = json.loads((folder / "encode.json").read_text())
     else:
         encode = json.loads(encode_workload.remote(name, lengths, per_length, questions,
-                                                   receivers))
+                                                   receivers, ratios=ratios))
     names = receivers.split(",")
     served = {r: json.loads(t) for r, t in zip(names, serve_receiver.starmap(
         [(name, r) for r in names]))}
@@ -319,11 +367,11 @@ def main(name: str = "swarm-1", receivers: str = "ministral3-8b,qwen3-14b",
 
 @app.local_entrypoint()
 def detached(name: str = "swarm-1", receivers: str = "ministral3-8b,qwen3-14b",
-             skip_encode: bool = False):
+             skip_encode: bool = False, ratios: str = ""):
     """One remote call (``orchestrate``), so ``modal run --detach`` keeps the whole test alive if
     this client disconnects: ``modal run --detach scripts/swarm_loadtest.py::detached``."""
 
-    print(orchestrate.remote(name, receivers, skip_encode=skip_encode))
+    print(orchestrate.remote(name, receivers, skip_encode=skip_encode, ratios=ratios))
 
 
 if __name__ == "__main__":
