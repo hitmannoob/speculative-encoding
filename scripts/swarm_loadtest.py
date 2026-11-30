@@ -117,9 +117,11 @@ def _documents(lengths, per_length, questions, seed):
 def encode_workload(name: str, lengths: str = "8192,16384,32768", per_length: int = 4,
                     questions: int = 4, receivers: str = "ministral3-8b,qwen3-14b",
                     inkling_state: str = "ink-s2/state-step1500.pt", seed: int = 7,
-                    ratios: str = "") -> str:
+                    ratios: str = "", sender: str = LOOPED) -> str:
     """``ratios``: also save one query-compressed cache per question (the released 128x
-    compressor; another ratio reuses its weights with more slots), with its timings."""
+    compressor; another ratio reuses its weights with more slots), with its timings.
+    ``sender``: the reading model, Inkling 2 Mini (with ``inkling_state``) or any catalog
+    model of the released translator."""
     import os
 
     import torch
@@ -127,6 +129,7 @@ def encode_workload(name: str, lengths: str = "8192,16384,32768", per_length: in
 
     from speculative_encoding import checkpoints, looped, settings
     from speculative_encoding import encode as E
+    from speculative_encoding import models as se_models
     from speculative_encoding import prompts as P
     from speculative_encoding.api import SpeculativeEncoder
 
@@ -134,31 +137,41 @@ def encode_workload(name: str, lengths: str = "8192,16384,32768", per_length: in
     out = Path("/runs/swarm") / name
     out.mkdir(parents=True, exist_ok=True)
     docs = _documents([int(x) for x in lengths.split(",")], per_length, questions, seed)
-    state = torch.load(Path("/runs") / inkling_state, map_location="cpu")
-    state = state.get("source", state)
+    looped_sender = sender == LOOPED
+    if looped_sender:
+        state = torch.load(Path("/runs") / inkling_state, map_location="cpu")
+        state = state.get("source", state)
     receivers = receivers.split(",")
     ratio_list = [float(r) for r in ratios.split(",") if r]
-    report = {"name": name, "documents": {}, "receivers": {}, "ratios": ratio_list}
+    report = {"name": name, "documents": {}, "receivers": {}, "ratios": ratio_list,
+              "sender": sender, "gpu": torch.cuda.get_device_name(0)}
     compressor_paths = {}
 
     def translator_for(target):
         found = checkpoints.resolve("qwen3-14b", target, ratios=[128] if ratio_list else [])
         compressor_paths[target] = found.compressors.get(128.0)
         # The compressor reads the question through the receiver's own encoder input maps.
-        translator = checkpoints.load_checkpoint(
-            found.checkpoint, sources=[target] if ratio_list else [], targets=[target])
-        checkpoints.add_source(translator, LOOPED, checkpoints.SourceGeometry(49, 2304))
-        checkpoints.load_source_state(translator, LOOPED, state)
+        sources = [target] if ratio_list else []
+        if not looped_sender:
+            sources = [sender] + [key for key in sources if key != sender]
+        translator = checkpoints.load_checkpoint(found.checkpoint, sources=sources,
+                                                 targets=[target])
+        if looped_sender:
+            checkpoints.add_source(translator, LOOPED, checkpoints.SourceGeometry(49, 2304))
+            checkpoints.load_source_state(translator, LOOPED, state)
         return translator
 
     # -- sender side (GPU 0): Inkling reads each document once; the encoder memory is stored
     sender_device = torch.device("cuda:0")
     torch.cuda.set_device(sender_device)
-    source = looped.load_looped(INKLING_DIR, None, device=sender_device, name=LOOPED)
-    tokenizer = looped.patch_chat_template(AutoTokenizer.from_pretrained(INKLING_DIR))
-    reader = SpeculativeEncoder(translator_for(receivers[0]), LOOPED, receivers[0],
+    if looped_sender:
+        source = looped.load_looped(INKLING_DIR, None, device=sender_device, name=LOOPED)
+        tokenizer = looped.patch_chat_template(AutoTokenizer.from_pretrained(INKLING_DIR))
+    else:
+        source, tokenizer = se_models.load_model(sender, device=sender_device)
+    reader = SpeculativeEncoder(translator_for(receivers[0]), sender, receivers[0],
                                 device=sender_device, level=0,
-                                models={LOOPED: (source, tokenizer)})
+                                models={sender: (source, tokenizer)})
     reader.chunk = 8192
     memories = {}
     for doc_name, text, _ in docs:
@@ -180,8 +193,8 @@ def encode_workload(name: str, lengths: str = "8192,16384,32768", per_length: in
     torch.cuda.set_device(device)
     for target in receivers:
         translator = translator_for(target)
-        enc = SpeculativeEncoder(translator, LOOPED, target, device=device, level=0,
-                                 load_source=False, models={LOOPED: (None, tokenizer)},
+        enc = SpeculativeEncoder(translator, sender, target, device=device, level=0,
+                                 load_source=False, models={sender: (None, tokenizer)},
                                  compressors={r: compressor_paths[target] for r in ratio_list})
         enc.chunk = 8192
         level = "0"
@@ -320,7 +333,8 @@ def summarize(encode: dict, served: dict) -> dict:
 @app.function(image=encode_image, volumes=VOLUMES, timeout=8 * 60 * 60, cpu=2, memory=8192)
 def orchestrate(name: str, receivers: str = "ministral3-8b,qwen3-14b",
                 lengths: str = "8192,16384,32768", per_length: int = 4, questions: int = 4,
-                skip_encode: bool = False, ratios: str = "") -> str:
+                skip_encode: bool = False, ratios: str = "", sender: str = LOOPED,
+                gpu: str = GPU) -> str:
     """The whole test server side: encode, then every receiver's serve in parallel, then the
     summary, all written to ``/runs/swarm/<name>/``."""
 
@@ -328,11 +342,11 @@ def orchestrate(name: str, receivers: str = "ministral3-8b,qwen3-14b",
     if skip_encode:
         encode = json.loads((folder / "encode.json").read_text())
     else:
-        encode = json.loads(encode_workload.remote(name, lengths, per_length, questions,
-                                                   receivers, ratios=ratios))
+        encode = json.loads(encode_workload.with_options(gpu=f"{gpu}:2").remote(
+            name, lengths, per_length, questions, receivers, ratios=ratios, sender=sender))
     names = receivers.split(",")
-    served = {r: json.loads(t) for r, t in zip(names, serve_receiver.starmap(
-        [(name, r) for r in names]))}
+    served = {r: json.loads(t) for r, t in zip(names, serve_receiver.with_options(
+        gpu=gpu).starmap([(name, r) for r in names]))}
     runs.reload()
     summary = summarize(encode, served)
     (folder / "serve.json").write_text(json.dumps(served, indent=2))
@@ -366,11 +380,13 @@ def main(name: str = "swarm-1", receivers: str = "ministral3-8b,qwen3-14b",
 
 @app.local_entrypoint()
 def detached(name: str = "swarm-1", receivers: str = "ministral3-8b,qwen3-14b",
-             skip_encode: bool = False, ratios: str = ""):
+             skip_encode: bool = False, ratios: str = "", sender: str = LOOPED,
+             gpu: str = GPU):
     """One remote call (``orchestrate``), so ``modal run --detach`` keeps the whole test alive if
     this client disconnects: ``modal run --detach scripts/swarm_loadtest.py::detached``."""
 
-    print(orchestrate.remote(name, receivers, skip_encode=skip_encode, ratios=ratios))
+    print(orchestrate.remote(name, receivers, skip_encode=skip_encode, ratios=ratios,
+                             sender=sender, gpu=gpu))
 
 
 if __name__ == "__main__":
