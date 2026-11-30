@@ -168,6 +168,31 @@ cache unchanged (QuALITY, ~5.6k tokens kept as ~44: 87-91% of the full translate
 measured: documents past 16k tokens; speed (on an RTX PRO 6000 with Hugging Face prefill,
 translation did not beat an 8B receiver reading 8k-32k tokens itself).
 
+### The other direction: Inkling 2 Mini as a receiver
+
+Inkling also **receives**. Its cache is not one K/V pair per layer: layers 6-17 run three times
+per token and each run keeps its own cache layer (48 visits), with key and value inputs mixed
+from finished blocks and gated by loop messages. `looped_target.LoopedTarget` predicts each
+visit's key and value inputs (96 streams of width 2304 per token) and writes Inkling's cache with
+its own frozen projections and short convolutions, in 2,048-token chunks, re-reading the last 4
+document tokens natively. On Inkling's own inputs the written K/V match its native cache to
+0.55% (max over visits), against a 10% bf16 floor between two native passes.
+
+`checkpoints.add_target` adds an output head for Inkling (171.7M parameters); only it trains, from
+two frozen senders (Qwen3 14B, Ministral 3 8B): `scripts/train_inkling.py::train --direction
+receive` (3,000 cache-fit steps, then 1,000 distillation steps). Strict paired evaluation
+(`scripts/eval_inkling.py::receiver`, ~245 questions per sender):
+
+| Sender | trained with | retention | paired p |
+|---|---|---|---|
+| Qwen3 14B | yes | 99% | 0.69 |
+| Ministral 3 8B | yes | 98% | 0.44 |
+| Qwen3.5 9B | no | 99% | 0.83 |
+| Ministral 3 14B | no | 97% | 0.26 |
+
+Pooled: 98.1% (836 / 852); no sender differs significantly from Inkling reading the document.
+BoolQ is the one task with a consistent small loss (44-47 vs 49 of 50).
+
 ## Smaller GPUs
 
 - The source model stays on the CPU except during its prefill.
