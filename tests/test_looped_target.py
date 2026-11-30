@@ -67,3 +67,26 @@ def test_writer_is_differentiable(target):
                for keys, values in captured.values())
     loss.backward()
     assert streams.grad is not None and streams.grad.abs().sum() > 0
+
+
+def test_chunked_writer_matches_one_pass(target):
+    ids = target.probe_ids(40)
+    streams = target.attention_inputs(ids)[4:]
+    header = target.native_prefix(ids[:4])
+    positions = torch.arange(4, 40)
+    whole, whole_kv = target.write_prefix(ids[4:], streams, header, positions, capture=True,
+                                          tail=0)
+    target.chunk = 7
+    try:
+        chunked, chunked_kv = target.write_prefix(ids[4:], streams, header, positions,
+                                                  capture=True, tail=4)
+        chunked0, chunked0_kv = target.write_prefix(ids[4:], streams, header, positions,
+                                                    capture=True, tail=0)
+    finally:
+        target.chunk = 2048
+    for visit, (keys, values) in whole_kv.items():
+        torch.testing.assert_close(chunked0_kv[visit][0], keys, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(chunked0_kv[visit][1], values, rtol=1e-4, atol=1e-5)
+    for a, b in zip(whole.layers, chunked0.layers):
+        torch.testing.assert_close(a.keys, b.keys, rtol=1e-4, atol=1e-5)
+    assert len(chunked_kv) == len(whole_kv)

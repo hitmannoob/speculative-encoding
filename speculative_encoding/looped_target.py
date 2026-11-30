@@ -188,17 +188,28 @@ class LoopedTarget(LoopedSource):
                              f"[{tokens}, {self.target_streams}, {self.width}]")
         written = tokens - min(tail, tokens - 1)
         cache = copy.deepcopy(header_cache)
-        record = {"tokens": written, "kv": {}} if capture else None
         positions = positions.reshape(-1).to(self.device)
-        with self._substitute(streams[:written], record):
-            self.decoder(input_ids=ids[:written].view(1, -1),
-                         position_ids=positions[:written].view(1, -1), cache=cache,
-                         use_cache=True)
+        captured = {}
+        # In chunks of ``self.chunk`` tokens: Inkling's attention builds its relative-position
+        # bias ([heads, queries, keys]) before the attention function, 25 GB per visit for one
+        # 16k-token call.
+        for first in range(0, written, self.chunk):
+            last = min(written, first + self.chunk)
+            record = {"tokens": last - first, "kv": {}} if capture else None
+            with self._substitute(streams[first:last], record):
+                self.decoder(input_ids=ids[first:last].view(1, -1),
+                             position_ids=positions[first:last].view(1, -1), cache=cache,
+                             use_cache=True)
+            for visit, (keys, values) in (record["kv"].items() if capture else ()):
+                if visit in captured:
+                    keys = torch.cat((captured[visit][0], keys), dim=-2)
+                    values = torch.cat((captured[visit][1], values), dim=-2)
+                captured[visit] = (keys, values)
         if written < tokens:
             self.decoder(input_ids=ids[written:].view(1, -1),
                          position_ids=positions[written:].view(1, -1), cache=cache,
                          use_cache=True)
-        return cache, (record["kv"] if capture else None)
+        return cache, (captured if capture else None)
 
     @torch.no_grad()
     def native_prefix(self, ids, positions=None):

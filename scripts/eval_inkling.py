@@ -353,6 +353,140 @@ def compress_receiver(run: str, receiver: str, state_file: str, counts: dict,
     return text
 
 
+# ---- The other direction: Inkling 2 Mini as the receiver -------------------------------------
+# Senders (loaded one at a time on GPU 0) read each document; the translator with Inkling's
+# trained receiver head writes Inkling's cache on GPU 1, and Inkling answers from it. Inkling's
+# native answer (reading the document itself) is computed once per question and paired with
+# every sender's translated answer. Same rows, instructions and strict grading as ``suite``.
+
+RECEIVER_SUITE = {"hotpotqa": 50, "squad": 50, "boolq": 50, "race": 50, "quality": 30,
+                  "long16k": 15}
+
+
+@app.function(image=image, gpu=f"{GPU}:2", volumes=VOLUMES, secrets=SECRETS,
+              timeout=6 * 60 * 60, memory=196608)
+def receiver_suite(run: str = "recv-s2", state_file: str = "latest.pt",
+                   senders: str = "qwen3-14b,ministral3-8b,qwen35-9b,ministral3-14b",
+                   counts: dict | None = None, seed: int = 2026, max_minutes: float = 0) -> str:
+    """``max_minutes``: stop starting new questions after this long (0: no limit)."""
+
+    import os
+
+    import torch
+    from transformers import AutoTokenizer
+
+    from speculative_encoding import checkpoints, looped, settings
+    from speculative_encoding import encode as E
+    from speculative_encoding import models as se_models
+    from speculative_encoding import prompts as P
+    from speculative_encoding.looped_target import LoopedTarget
+    from speculative_encoding.translator import fast_inference
+
+    os.environ.setdefault("UT_BF16_CACHE_TOLERANCE", "6e-2")  # see qa_receiver
+    started = time.perf_counter()
+    senders = senders.split(",")
+    source_device, device = torch.device("cuda:0"), torch.device("cuda:1")
+    torch.cuda.set_device(device)
+    receiver = LoopedTarget(looped.load_looped(INKLING_DIR, None, device=device, name=LOOPED,
+                                               check=False).model, LOOPED, check=False, tail=4)
+    tokenizer = looped.patch_chat_template(AutoTokenizer.from_pretrained(INKLING_DIR))
+    folder = checkpoints.resolve(senders[0], senders[-1]).checkpoint
+    translator = checkpoints.load_checkpoint(folder, sources=senders, targets=[])
+    checkpoints.add_target(translator, LOOPED, receiver.target_geometry(), state_init="random")
+    saved = torch.load(Path("/runs") / run / state_file, map_location="cpu")
+    checkpoints.load_target_state(translator, LOOPED, saved.get("target", saved))
+    translator = translator.to(device).eval().requires_grad_(False)
+    level = 0
+    try:
+        fast_inference.install(6)
+        level = 6
+    except Exception:  # noqa: BLE001 - eager reference path
+        fast_inference.install(0)
+    hf_cache.commit()
+    eos = se_models.generation_config(receiver.model, 1)["eos_token_ids"]
+    config = {**P.SERVING_CONFIG, "name": P.SERVING_ARM, "max_doc_tokens": 10 ** 7}
+    rows = _suite_rows(counts or RECEIVER_SUITE, seed)
+    path = Path(f"/runs/{run}/receiver-suite-{_tag(state_file)}.jsonl")
+    natives, results = {}, []
+    out = open(path, "w")
+    timed_out = False
+    for key in senders:
+        sender, sender_tokenizer = se_models.load_model(key, device=source_device)
+        for index, row in enumerate(rows):
+            if max_minutes and time.perf_counter() - started > 60 * max_minutes:
+                timed_out = True
+                break
+            record = {"sender": key, "task": row["task"], "id": row["id"], "gold": row["gold"]}
+            max_tokens = {"short": 32, "yesno": 8, "choice": 8}[row["grade"]]
+            try:
+                chat = P.chat_row(row["task"], row["id"], row["document"],
+                                  question=row["question"])
+                sample = P.make_sample(chat, sender_tokenizer, tokenizer, kind="task",
+                                       config=config)
+                header = list(sample.target.header_ids)
+                doc_ids = torch.tensor(sample.target.doc_ids, device=device)
+                after = torch.tensor(sample.target.after_ids, device=device)
+                start = len(header) + int(doc_ids.numel())
+                with torch.no_grad():
+                    if row["id"] not in natives:  # Inkling reading the document: once
+                        cache = receiver.native_prefix(torch.tensor(
+                            header + sample.target.doc_ids, device=device))
+                        text = tokenizer.decode(receiver.greedy(
+                            cache, after, start, max_new_tokens=max_tokens,
+                            eos_token_ids=eos), skip_special_tokens=True)
+                        natives[row["id"]] = {"reply": text.strip()[:200], **_grade(row, text)}
+                        del cache
+                    host = se_models.source_rows_host(sender, sample.source.header_ids,
+                                                      sample.source.doc_ids, device)
+                    doc = P.document_tensors(sample, host, receiver, device)
+                    # The library's chunked translation (halo'd chunks, identical output),
+                    # then Inkling's output head chunk by chunk.
+                    states = E.decode_states(E.Direction(translator, key, LOOPED, level, False,
+                                                         0), doc, 8192)
+                    head = translator.head(LOOPED)
+                    with settings.autocast(device):
+                        hidden = torch.cat([head(states[i:i + 2048]).to(receiver.dtype)
+                                            for i in range(0, states.shape[0], 2048)])
+                    del states
+                    cache, _ = receiver.write_prefix(
+                        doc_ids, hidden,
+                        receiver.native_prefix(torch.tensor(header, device=device)),
+                        doc.target_positions)
+                    text = tokenizer.decode(receiver.greedy(
+                        cache, after, start, max_new_tokens=max_tokens, eos_token_ids=eos),
+                        skip_special_tokens=True)
+                    record["doc_tokens"] = int(doc_ids.numel())
+                    record["translated"] = {"reply": text.strip()[:200], **_grade(row, text)}
+                    record["native"] = natives[row["id"]]
+                    del cache, hidden, doc, host
+            except torch.OutOfMemoryError as error:
+                record["skipped"] = f"OOM: {str(error)[:120]}"
+                torch.cuda.empty_cache()
+            results.append(record)
+            out.write(json.dumps(record) + "\n")
+            if index % 25 == 24:
+                out.flush()
+                runs.commit()
+        del sender
+        torch.cuda.empty_cache()
+        out.flush()
+        runs.commit()
+        if timed_out:
+            break
+    out.close()
+    by_sender = {}
+    for record in results:
+        by_sender.setdefault(record["sender"], []).append(record)
+    report = {"job": "receiver_suite", "run": run, "state": _tag(state_file),
+              "step": saved.get("step"), "level": level, "timed_out": timed_out,
+              "senders": {key: _summary(items) for key, items in by_sender.items()},
+              "seconds": round(time.perf_counter() - started, 1)}
+    text = _plain(report)
+    Path(f"/runs/{run}/receiver-suite-{_tag(state_file)}.json").write_text(text)
+    runs.commit()
+    return text
+
+
 @app.function(image=image, volumes={"/hf": hf_cache}, timeout=30 * 60, cpu=4, memory=16384)
 def suite_preview(counts: dict, seed: int = 2026) -> str:
     """CPU only: the graders on fixed replies, McNemar, and a few built rows per task."""
@@ -673,6 +807,20 @@ def compress(run: str = "ink-s2", state_file: str = "state-step1500.pt",
     for receiver, text in zip(names, compress_receiver.starmap(
             [(run, receiver, state_file, counts) for receiver in names])):
         _save(f"compress-{run}-{_tag(state_file)}-{receiver}.json", text)
+
+
+@app.local_entrypoint()
+def receiver(run: str = "recv-s2", state_file: str = "latest.pt",
+             senders: str = "qwen3-14b,ministral3-8b,qwen35-9b,ministral3-14b",
+             tasks: str = "", max_minutes: float = 0):
+    """``tasks``: ``name=count,...`` to override ``RECEIVER_SUITE`` (a smoke run)."""
+
+    counts = None
+    if tasks:
+        counts = {name: int(count) for name, count in
+                  (item.split("=") for item in tasks.split(","))}
+    _save(f"receiver-suite-{run}-{_tag(state_file)}.json",
+          receiver_suite.remote(run, state_file, senders, counts, 2026, max_minutes))
 
 
 @app.local_entrypoint()
