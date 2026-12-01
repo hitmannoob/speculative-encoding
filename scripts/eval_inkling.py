@@ -783,20 +783,31 @@ def qa(run: str, receivers: str = "ministral3-8b,qwen3-14b", count: int = 100,
         _save(f"eval-qa-{run}-{_tag(state_file)}-{receiver}.json", text)
 
 
+@app.function(image=image, volumes={"/runs": runs}, timeout=6 * 60 * 60, cpu=2, memory=4096)
+def suite_orchestrate(run: str, state_file: str, receivers: str, counts: dict,
+                      gpu: str = GPU) -> str:
+    names = receivers.split(",")
+    fn = suite_receiver.with_options(gpu=gpu)
+    results = {}
+    for receiver, text in zip(names, fn.starmap(
+            [(run, receiver, state_file, counts) for receiver in names])):
+        results[receiver] = json.loads(text)
+    return json.dumps(results, indent=2)
+
+
 @app.local_entrypoint()
 def suite(run: str = "ink-s2", state_file: str = "state-step1500.pt",
           receivers: str = "ministral3-8b,qwen3-14b,qwen35-9b,gemma3-12b,ministral3-14b,gemma4-12b",
-          tasks: str = ""):
+          tasks: str = "", gpu: str = GPU):
     """``tasks``: ``name=count,...`` to override ``SUITE`` (e.g. a quick ``squad=5,boolq=5``)."""
 
     counts = dict(SUITE)
     if tasks:
         counts = {name: int(count) for name, count in
                   (item.split("=") for item in tasks.split(","))}
-    names = receivers.split(",")
-    for receiver, text in zip(names, suite_receiver.starmap(
-            [(run, receiver, state_file, counts) for receiver in names])):
-        _save(f"suite-{run}-{_tag(state_file)}-{receiver}.json", text)
+    raw = suite_orchestrate.remote(run, state_file, receivers, counts, gpu)
+    for receiver, payload in json.loads(raw).items():
+        _save(f"suite-{run}-{_tag(state_file)}-{receiver}.json", json.dumps(payload, indent=2))
 
 
 @app.local_entrypoint()

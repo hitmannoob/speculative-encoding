@@ -162,9 +162,11 @@ def serve_receiver(name: str, receiver: str, engine_from: str = "swarm/swarm-1",
 
 @app.function(image=encode_image, volumes=VOLUMES, timeout=8 * 60 * 60, cpu=2, memory=8192)
 def orchestrate(name: str, receivers: str = "ministral3-8b,qwen3-14b", gpu: str = GPU,
-                skip_encode: bool = False, out_tag: str = "") -> str:
+                skip_encode: bool = False, out_tag: str = "",
+                inkling_state: str = "ink-s2/state-step1500.pt") -> str:
     if not skip_encode:
-        encode_memories.with_options(gpu=gpu).remote(name, receiver=receivers.split(",")[0])
+        encode_memories.with_options(gpu=gpu).remote(
+            name, receiver=receivers.split(",")[0], inkling_state=inkling_state)
     names = receivers.split(",")
     served = {r: json.loads(t) for r, t in zip(names, serve_receiver.with_options(
         gpu=gpu).starmap([(name, r, "swarm/swarm-1", out_tag) for r in names]))}
@@ -197,7 +199,8 @@ def orchestrate(name: str, receivers: str = "ministral3-8b,qwen3-14b", gpu: str 
 
 @app.local_entrypoint()
 def detached(name: str = "xmodel-1", receivers: str = "ministral3-8b,qwen3-14b",
-             gpu: str = GPU, skip_encode: bool = False, out_tag: str = ""):
+             gpu: str = GPU, skip_encode: bool = False, out_tag: str = "",
+             inkling_state: str = "ink-s2/state-step1500.pt"):
     """One remote call, so ``modal run --detach`` survives a dropped client."""
 
-    print(orchestrate.remote(name, receivers, gpu, skip_encode, out_tag))
+    print(orchestrate.remote(name, receivers, gpu, skip_encode, out_tag, inkling_state))

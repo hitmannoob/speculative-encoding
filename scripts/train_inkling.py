@@ -91,13 +91,13 @@ def _wiki_articles(split):
         yield "".join(article)
 
 
-def _wiki_rows(split, count, rng):
-    """Articles packed to a length drawn log-uniformly in [256, 8000] tokens (about four
-    characters a token); the last ~1,000 characters become the continuation answer."""
+def _wiki_rows(split, count, rng, *, min_tokens: int = 256, max_tokens: int = 8000):
+    """Articles packed to a length drawn log-uniformly in [min_tokens, max_tokens] tokens (about
+    four characters a token); the last ~1,000 characters become the continuation answer."""
 
     rows, articles = [], _wiki_articles(split)
     for index in range(count):
-        budget = int(4 * 256 * (8000 / 256) ** rng.random())
+        budget = int(4 * min_tokens * (max_tokens / min_tokens) ** rng.random())
         text = ""
         while len(text) < budget + 1200:
             try:
@@ -108,6 +108,70 @@ def _wiki_rows(split, count, rng):
         cut = text.rfind(" ", 0, len(text) - 1000)
         rows.append(_row("wikitext", f"{split}-{index}", text[:cut], CONTINUE, text[cut:],
                          "continuation"))
+    return rows
+
+
+def _long_qa_rows(split, count, rng, *, source_name: str, min_tokens: int = 2500,
+                  max_tokens: int = 10240):
+    """Needle-in-haystack QA: 1-3 evidence sets from HotpotQA or SQuAD placed at random
+    positions inside WikiText-103 filler of log-uniform [min_tokens, max_tokens] tokens.
+    Strictly uses ``split`` for both filler and QA (no train/eval leakage)."""
+
+    from datasets import load_dataset
+
+    filler = "".join(load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1",
+                                  split=split)["text"])
+    if source_name == "long_hotpot":
+        data = load_dataset("hotpotqa/hotpot_qa", "distractor", split=split)
+
+        def pick_item(idx):
+            item = data[idx]
+            text = "\n\n".join(f"{t}\n{''.join(s)}" for t, s in
+                               zip(item["context"]["title"], item["context"]["sentences"]))
+            return item["id"], text, item["question"], item["answer"]
+
+        blocks_range = (1, 3)
+    else:
+        data = load_dataset("rajpurkar/squad", split=split)
+
+        def pick_item(idx):
+            item = data[idx]
+            return item["id"], item["context"], item["question"], item["answers"]["text"][0]
+
+        blocks_range = (1, 2)
+
+    pool = list(range(len(data)))
+    rng.shuffle(pool)
+    cursor = 0
+
+    def next_idx():
+        nonlocal cursor
+        if cursor >= len(pool):
+            rng.shuffle(pool)
+            cursor = 0
+        val = pool[cursor]
+        cursor += 1
+        return val
+
+    rows = []
+    for i in range(count):
+        target_tokens = int(min_tokens * (max_tokens / min_tokens) ** rng.random())
+        n_blocks = rng.randint(*blocks_range)
+        blocks = [pick_item(next_idx()) for _ in range(n_blocks)]
+        chosen = rng.choice(blocks)
+        budget = max(0, target_tokens * 4 - sum(len(b[1]) for b in blocks))
+        start = rng.randrange(0, max(1, len(filler) - budget - 1))
+        padding = filler[start:start + budget]
+        cuts = sorted(rng.randrange(0, max(1, len(padding))) for _ in blocks)
+        parts, last = [], 0
+        for cut, (_, text, _, _) in zip(cuts, blocks):
+            cut = padding.rfind("\n", 0, cut) + 1 if cut else 0
+            parts += [padding[last:cut], "\n\n" + text + "\n\n"]
+            last = cut
+        parts.append(padding[last:])
+        doc = "".join(parts)
+        rows.append(_row(source_name, f"{split}-{i}-{chosen[0]}", doc, chosen[2], chosen[3],
+                         "long_qa"))
     return rows
 
 
@@ -188,10 +252,60 @@ def prepare_data(train_rows: int = 30000, eval_rows: int = 60, seed: int = 0) ->
     return json.dumps(report)
 
 
+@app.function(image=image, volumes={"/runs": runs, "/hf": hf_cache}, timeout=2 * 60 * 60,
+              cpu=8, memory=32768)
+def prepare_long_data(train_rows: int = 12000, seed: int = 1,
+                      out_dir: str = "/runs/data-long") -> str:
+    """Long-doc QA + short QA + continuation mix for Stage 2 distillation (keeps BoolQ, RACE,
+    and QuALITY strictly out-of-distribution)."""
+
+    rng = random.Random(seed)
+    train = (
+        _long_qa_rows("train", int(train_rows * 0.35), rng, source_name="long_hotpot",
+                      min_tokens=2500, max_tokens=10240)
+        + _long_qa_rows("train", int(train_rows * 0.15), rng, source_name="long_squad",
+                        min_tokens=2500, max_tokens=10240)
+        + _wiki_rows("train", int(train_rows * 0.15), rng, min_tokens=1000, max_tokens=10240)
+        + _hotpot_rows("train", int(train_rows * 0.15), rng)
+        + _squad_rows("train", int(train_rows * 0.10), rng)
+        + _arc_rows("train", int(train_rows * 0.05), rng)
+        + _gsm8k_rows("train", int(train_rows * 0.05), rng)
+    )
+    evaluation = (
+        _long_qa_rows("validation", 15, rng, source_name="long_hotpot",
+                      min_tokens=6000, max_tokens=10240)
+        + _long_qa_rows("validation", 15, rng, source_name="long_squad",
+                        min_tokens=6000, max_tokens=10240)
+        + _hotpot_rows("validation", 10, rng)
+        + _squad_rows("validation", 10, rng)
+        + _wiki_rows("validation", 10, rng, min_tokens=2000, max_tokens=10240)
+    )
+    rng.shuffle(train)
+    rng.shuffle(evaluation)
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    for file, rows in (("train.jsonl", train), ("eval.jsonl", evaluation)):
+        with open(f"{out_dir}/{file}", "w") as handle:
+            for row in rows:
+                handle.write(json.dumps(row) + "\n")
+    runs.commit()
+    sources = sorted({r["source"] for r in train})
+    report = {
+        "out_dir": out_dir, "train": len(train), "eval": len(evaluation),
+        "train_by_source": {s: sum(r["source"] == s for r in train) for s in sources},
+        "eval_by_source": {s: sum(r["source"] == s for r in evaluation)
+                           for s in sorted({r["source"] for r in evaluation})},
+        "avg_chars_long_qa": round(
+            sum(len(r["document"]) for r in train if r["kind"] == "long_qa")
+            / max(1, sum(r["kind"] == "long_qa" for r in train))),
+    }
+    print(json.dumps(report), flush=True)
+    return json.dumps(report)
+
+
 # ---- Training ----------------------------------------------------------------------------------
 
-def _load_rows(file):
-    with open(f"{DATA}/{file}") as handle:
+def _load_rows(file, data_dir: str = DATA):
+    with open(f"{data_dir}/{file}") as handle:
         return [json.loads(line) for line in handle]
 
 
@@ -200,7 +314,7 @@ class Trainer:
     optimizer on GPU 1."""
 
     def __init__(self, targets, *, stage, lr, warmup, steps, schedule, weight_decay, clip,
-                 init_state=None):
+                 init_state=None, max_doc_tokens: int = 8192):
         import torch
         from transformers import AutoTokenizer
 
@@ -241,7 +355,8 @@ class Trainer:
         self.optimizer = torch.optim.AdamW(self.trainable, lr=lr, weight_decay=weight_decay)
         self.schedule = dict(base=lr, warmup=warmup, steps=steps, schedule=schedule)
         self.clip, self.step = clip, 0
-        self.config = {**se_prompts.SERVING_CONFIG, "name": se_prompts.SERVING_ARM}
+        self.config = {**se_prompts.SERVING_CONFIG, "max_doc_tokens": int(max_doc_tokens),
+                       "name": se_prompts.SERVING_ARM}
 
     # -- one document ---------------------------------------------------------------------
     def samples(self, row):
@@ -327,42 +442,49 @@ class Trainer:
         report = {"step": self.step, "stage": self.stage, "eval": True,
                   "loss": {k: round(sum(v) / len(v), 5) for k, v in totals.items()}}
         contract = Path("/root/sample_document.txt").read_text()
-        questions = [r for r in rows if r["kind"] == "qa"][:qa_rows] + [
+        short_questions = [r for r in rows if r["kind"] == "qa"][:qa_rows] + [
             {"source": "contract", "id": f"contract:{i}", "document": contract,
              "question": q, "answer": a, "kind": "qa"} for i, (q, a) in enumerate(CONTRACT)]
-        qa = {}
-        for row in questions:
-            # Generation reads only the question's after_ids; the reference answer is graded.
-            samples, source_rows = self.samples(row)
-            for key, sample in (samples or {}).items():
-                interface, tokenizer = self.receivers[key]
-                eos = generation_config(interface.model, 1)["eos_token_ids"]
-                prepared = training.prepare(interface, sample, source_rows, self.device,
-                                            stage=1)
-                with torch.no_grad():
-                    hidden = training.translate(self.translator, LOOPED, prepared, interface)
-                    cache, _ = interface.write_prefix(prepared.doc_ids, hidden,
-                                                      prepared.header_cache,
-                                                      prepared.doc.target_positions)
-                    after = torch.tensor(sample.target.after_ids, device=self.device)
-                    start = len(prepared.header_ids) + int(prepared.doc_ids.numel())
-                    translated = interface.greedy(cache, after, start,
-                                                  max_new_tokens=max_new_tokens,
-                                                  eos_token_ids=eos)
-                    native_ids = torch.tensor(sample.target.header_ids + sample.target.doc_ids
-                                              + sample.target.after_ids, device=self.device)
-                    native = interface.generate(native_ids, max_new_tokens=max_new_tokens,
-                                                eos_token_ids=eos)
-                for arm, ids in (("translated", translated), ("native", native)):
-                    text = tokenizer.decode(ids, skip_special_tokens=True)
-                    entry = qa.setdefault(key, {}).setdefault(arm, {"f1": [], "hit": []})
-                    entry["f1"].append(se_prompts.token_f1(text, row["answer"]))
-                    entry["hit"].append(se_prompts.normalize_text(row["answer"])
-                                        in se_prompts.normalize_text(text))
-        report["qa"] = {key: {arm: {"f1": round(sum(v["f1"]) / len(v["f1"]), 4),
-                                    "hit": round(sum(v["hit"]) / len(v["hit"]), 4),
-                                    "n": len(v["f1"])} for arm, v in arms.items()}
-                        for key, arms in qa.items()}
+        long_questions = [r for r in rows if r["kind"] == "long_qa"][:qa_rows]
+
+        def run_qa(qlist):
+            qa = {}
+            for row in qlist:
+                samples, source_rows = self.samples(row)
+                for key, sample in (samples or {}).items():
+                    interface, tokenizer = self.receivers[key]
+                    eos = generation_config(interface.model, 1)["eos_token_ids"]
+                    prepared = training.prepare(interface, sample, source_rows, self.device,
+                                                stage=1)
+                    with torch.no_grad():
+                        hidden = training.translate(self.translator, LOOPED, prepared, interface)
+                        cache, _ = interface.write_prefix(prepared.doc_ids, hidden,
+                                                          prepared.header_cache,
+                                                          prepared.doc.target_positions)
+                        after = torch.tensor(sample.target.after_ids, device=self.device)
+                        start = len(prepared.header_ids) + int(prepared.doc_ids.numel())
+                        translated = interface.greedy(cache, after, start,
+                                                      max_new_tokens=max_new_tokens,
+                                                      eos_token_ids=eos)
+                        native_ids = torch.tensor(sample.target.header_ids + sample.target.doc_ids
+                                                  + sample.target.after_ids, device=self.device)
+                        native = interface.generate(native_ids, max_new_tokens=max_new_tokens,
+                                                    eos_token_ids=eos)
+                    del prepared, hidden, cache
+                    for arm, ids in (("translated", translated), ("native", native)):
+                        text = tokenizer.decode(ids, skip_special_tokens=True)
+                        entry = qa.setdefault(key, {}).setdefault(arm, {"f1": [], "hit": []})
+                        entry["f1"].append(se_prompts.token_f1(text, row["answer"]))
+                        entry["hit"].append(se_prompts.normalize_text(row["answer"])
+                                            in se_prompts.normalize_text(text))
+            return {key: {arm: {"f1": round(sum(v["f1"]) / len(v["f1"]), 4),
+                                "hit": round(sum(v["hit"]) / len(v["hit"]), 4),
+                                "n": len(v["f1"])} for arm, v in arms.items()}
+                    for key, arms in qa.items()}
+
+        report["qa"] = run_qa(short_questions)
+        if long_questions:
+            report["qa_long"] = run_qa(long_questions)
         report["seconds"] = round(time.perf_counter() - started, 1)
         return report
 
@@ -400,7 +522,7 @@ class ReceiverTrainer(Trainer):
     per-target ones are in ``Trainer``."""
 
     def __init__(self, senders, *, stage, lr, warmup, steps, schedule, weight_decay, clip,
-                 init_state=None):
+                 init_state=None, max_doc_tokens: int = 8192):
         import torch
         from transformers import AutoTokenizer
 
@@ -436,7 +558,8 @@ class ReceiverTrainer(Trainer):
         self.optimizer = torch.optim.AdamW(self.trainable, lr=lr, weight_decay=weight_decay)
         self.schedule = dict(base=lr, warmup=warmup, steps=steps, schedule=schedule)
         self.clip, self.step = clip, 0
-        self.config = {**se_prompts.SERVING_CONFIG, "name": se_prompts.SERVING_ARM}
+        self.config = {**se_prompts.SERVING_CONFIG, "max_doc_tokens": int(max_doc_tokens),
+                       "name": se_prompts.SERVING_ARM}
         self.eos = se_models.generation_config(self.receiver.model, 1)["eos_token_ids"]
 
     def _sender_sample(self, key, row):
@@ -552,6 +675,327 @@ class ReceiverTrainer(Trainer):
         return True
 
 
+class SingleGPUTrainer:
+    """Phase-batched single-GPU sender trainer (fits Inkling 2 Mini + 3 receivers + 10k-token
+    docs on ONE 80 GB H100).
+
+    Because Inkling and all receivers are frozen, we alternate cleanly on ``cuda:0``:
+    1. Move Inkling onto GPU, extract ``source_rows`` for ``source_chunk`` docs into host RAM,
+       then park Inkling on CPU.
+    2. For each mini-batch of ``batch_size`` docs, swap each receiver onto GPU one at a time,
+       accumulate its gradients over the mini-batch, then combine across receivers with
+       GradNorm ``balanced_gradient`` and take one AdamW step.
+    """
+
+    def __init__(self, targets, *, stage, lr, warmup, steps, schedule, weight_decay, clip,
+                 init_state=None, max_doc_tokens: int = 12288, batch_size: int = 4,
+                 source_chunk: int = 32):
+        import torch
+        from accelerate.hooks import remove_hook_from_module
+        from transformers import AutoTokenizer
+
+        from speculative_encoding import checkpoints, looped, training
+        from speculative_encoding import models as se_models
+        from speculative_encoding import prompts as se_prompts
+        from speculative_encoding.translator import fast_inference
+
+        self.torch, self.training, self.checkpoints = torch, training, checkpoints
+        self.se_prompts, self.se_models = se_prompts, se_models
+        self.stage, self.targets = int(stage), list(targets)
+        self.device = torch.device("cuda:0")
+        self.batch_size = int(batch_size)
+        self.source_chunk = int(source_chunk)
+        torch.cuda.set_device(self.device)
+        fast_inference.install(0)
+
+        # Load Inkling on GPU (for bf16 dequant), strip accelerate hooks so .to("cpu") works,
+        # then park it in host RAM.
+        self.source = looped.load_looped(INKLING_DIR, None, device=self.device, name=LOOPED)
+        remove_hook_from_module(self.source.model, recurse=True)
+        self.source.model.to("cpu")
+        torch.cuda.empty_cache()
+        self.source_tokenizer = looped.patch_chat_template(
+            AutoTokenizer.from_pretrained(INKLING_DIR))
+
+        # Load each receiver on CPU (or verify briefly on GPU if desired); only one moves to GPU
+        # at a time during training/eval.
+        self.receivers = {}
+        for key in self.targets:
+            interface, tokenizer = se_models.load_model(key, device="cpu", check=False)
+            if not interface.all_full_attention:
+                raise NotImplementedError(f"{key}: only full-attention receivers train here")
+            self.receivers[key] = (interface, tokenizer)
+
+        folders = {checkpoints.resolve("qwen3-14b", key).checkpoint for key in self.targets}
+        assert len(folders) == 1, folders
+        folder = folders.pop()
+        translator = checkpoints.load_checkpoint(folder, sources=[], targets=self.targets)
+        checkpoints.add_source(translator, LOOPED, self.source.source_geometry(),
+                               state_init="depth_mean",
+                               references=checkpoints.checkpoint_states(folder),
+                               generator=torch.Generator().manual_seed(0))
+        if init_state is not None:
+            checkpoints.load_source_state(translator, LOOPED, init_state)
+        self.translator = translator.to(self.device).eval()
+        self.trainable = training.freeze_all_but_source(self.translator, LOOPED)
+        training.checkpoint_blocks(self.translator)
+        self.optimizer = torch.optim.AdamW(self.trainable, lr=lr, weight_decay=weight_decay)
+        self.schedule = dict(base=lr, warmup=warmup, steps=steps, schedule=schedule)
+        self.clip, self.step, self.docs_seen = clip, 0, 0
+        self.config = {**se_prompts.SERVING_CONFIG, "max_doc_tokens": int(max_doc_tokens),
+                       "name": se_prompts.SERVING_ARM}
+        total_gb = torch.cuda.get_device_properties(self.device).total_memory / 1e9
+        # On 141 GB H200 / 192 GB B200, all 3 receivers (~73.5 GB) + translator (~3.5 GB) fit
+        # simultaneously with ~64 GB free for activations -> swap once per source_chunk, not step!
+        self.resident_receivers = total_gb >= 120.0
+        self._receivers_on_gpu = False
+
+    def load_receivers_to_gpu(self):
+        if self._receivers_on_gpu:
+            return
+        for key in self.targets:
+            self.receivers[key][0].model.to(self.device)
+        self._receivers_on_gpu = True
+
+    def offload_receivers_to_cpu(self):
+        if not self._receivers_on_gpu:
+            return
+        for key in self.targets:
+            self.receivers[key][0].model.to("cpu")
+        self._receivers_on_gpu = False
+        self.torch.cuda.empty_cache()
+
+    def _build_samples(self, row):
+        se_prompts = self.se_prompts
+        chat = se_prompts.chat_row(row["source"], row["id"], row["document"],
+                                   question=row["question"], target=row["answer"])
+        samples = {}
+        for key, (_, tokenizer) in self.receivers.items():
+            sample = se_prompts.make_sample(chat, self.source_tokenizer, tokenizer, kind="task",
+                                            target_text=row["answer"], config=self.config)
+            if sample is not None:
+                samples[key] = sample
+        return samples or None
+
+    def extract_source_rows(self, rows):
+        """Move Inkling onto GPU once, capture ``source_rows`` for every row into CPU RAM,
+        then move Inkling back to CPU."""
+
+        torch = self.torch
+        self.offload_receivers_to_cpu()
+        items = []
+        self.source.model.to(self.device)
+        try:
+            for row in rows:
+                samples = self._build_samples(row)
+                if not samples:
+                    continue
+                first = next(iter(samples.values()))
+                host = self.source.source_rows_host(
+                    first.source.header_ids, first.source.doc_ids, self.device)
+                # Copy stream-major pinned slice directly to a plain CPU tensor (no GPU copy).
+                rows_cpu = host.host[:, host.start:].transpose(0, 1).contiguous().clone()
+                items.append((row, samples, rows_cpu))
+        finally:
+            self.source.model.to("cpu")
+            torch.cuda.empty_cache()
+        return items
+
+    def train_batch(self, batch_items):
+        """One GradNorm-balanced optimizer step over ``batch_items`` (each ``(row, samples,
+        rows_cpu)``). Keeps all receivers resident on H200/B200; swaps per receiver on 80 GB GPUs."""
+
+        torch, training = self.torch, self.training
+        started = time.perf_counter()
+        if self.resident_receivers:
+            self.load_receivers_to_gpu()
+        per_target_grads = {}
+        per_target_losses = {}
+        skipped = []
+        for key in self.targets:
+            interface, _ = self.receivers[key]
+            swap = not self.resident_receivers
+            if swap:
+                interface.model.to(self.device)
+            accum = None
+            losses = []
+            try:
+                for row, samples, rows_cpu in batch_items:
+                    sample = samples.get(key)
+                    if sample is None:
+                        continue
+                    try:
+                        rows_gpu = rows_cpu.to(self.device, non_blocking=True)
+                        prepared = training.prepare(
+                            interface, sample, rows_gpu, self.device, stage=self.stage)
+                        hidden = training.translate(self.translator, LOOPED, prepared, interface)
+                        loss = training.loss_for(self.stage, interface, prepared, hidden)
+                        grads = torch.autograd.grad(loss, self.trainable)
+                        losses.append(float(loss.detach()))
+                        if accum is None:
+                            accum = [g.float() for g in grads]
+                        else:
+                            for a, g in zip(accum, grads):
+                                a.add_(g.float())
+                        del rows_gpu, prepared, hidden, loss, grads
+                    except torch.OutOfMemoryError as error:
+                        torch.cuda.empty_cache()
+                        skipped.append(f"{key}:{row['id']}:{str(error)[:80]}")
+            finally:
+                if swap:
+                    interface.model.to("cpu")
+                    torch.cuda.empty_cache()
+            if accum is not None and losses:
+                inv = 1.0 / len(losses)
+                per_target_grads[key] = [g * inv for g in accum]
+                per_target_losses[key] = round(sum(losses) / len(losses), 5)
+
+        if not per_target_grads:
+            return None
+        grads_list = list(per_target_grads.values())
+        combined = (training.balanced_gradient(grads_list) if len(grads_list) > 1
+                    else grads_list[0])
+        norm = float(torch.sqrt(sum(g.square().sum() for g in combined)))
+        scale = min(1.0, self.clip / max(norm, 1e-12))
+        for parameter, gradient in zip(self.trainable, combined):
+            parameter.grad = (gradient * scale).to(parameter.dtype)
+        lr = training.learning_rate(self.step, **self.schedule)
+        for group in self.optimizer.param_groups:
+            group["lr"] = lr
+        self.optimizer.step()
+        self.optimizer.zero_grad(set_to_none=True)
+        self.step += 1
+        self.docs_seen += len(batch_items)
+        record = {
+            "step": self.step, "docs": self.docs_seen, "stage": self.stage,
+            "batch": len(batch_items), "loss": per_target_losses,
+            "grad_norm": round(norm, 4), "lr": lr,
+            "seconds": round(time.perf_counter() - started, 2),
+            "gpu_peak_gb": round(torch.cuda.max_memory_allocated(self.device) / 1e9, 1),
+        }
+        if skipped:
+            record["skipped"] = skipped
+        return record
+
+    def evaluate(self, rows, *, qa_rows=20, max_new_tokens=48):
+        """Phase-batched evaluation on 1 GPU: Inkling runs once over all eval + contract rows,
+        then each receiver evaluates KL + short QA + long QA one at a time."""
+
+        torch, training, se_prompts = self.torch, self.training, self.se_prompts
+        from speculative_encoding.models import generation_config
+
+        started = time.perf_counter()
+        contract = Path("/root/sample_document.txt").read_text()
+        contract_rows = [
+            {"source": "contract", "id": f"contract:{i}", "document": contract,
+             "question": q, "answer": a, "kind": "qa"} for i, (q, a) in enumerate(CONTRACT)]
+        short_ids = {r["id"] for r in [r for r in rows if r["kind"] == "qa"][:qa_rows]} | {
+            r["id"] for r in contract_rows}
+        long_ids = {r["id"] for r in [r for r in rows if r["kind"] == "long_qa"][:qa_rows]}
+        eval_ids = {r["id"] for r in rows}
+
+        extracted = self.extract_source_rows(list(rows) + contract_rows)
+        totals, qa_short, qa_long = {}, {}, {}
+        if self.resident_receivers:
+            self.load_receivers_to_gpu()
+
+        for key in self.targets:
+            interface, tokenizer = self.receivers[key]
+            swap = not self.resident_receivers
+            if swap:
+                interface.model.to(self.device)
+            eos = generation_config(interface.model, 1)["eos_token_ids"]
+            try:
+                for row, samples, rows_cpu in extracted:
+                    sample = samples.get(key)
+                    if sample is None:
+                        continue
+                    rid = row["id"]
+                    with torch.no_grad():
+                        rows_gpu = rows_cpu.to(self.device, non_blocking=True)
+                        if rid in eval_ids:
+                            prepared = training.prepare(
+                                interface, sample, rows_gpu, self.device, stage=self.stage)
+                            hidden = training.translate(
+                                self.translator, LOOPED, prepared, interface)
+                            loss = training.loss_for(self.stage, interface, prepared, hidden)
+                            totals.setdefault(key, []).append(float(loss.detach()))
+                            del prepared, hidden, loss
+                        if rid in short_ids or rid in long_ids:
+                            prepared = training.prepare(
+                                interface, sample, rows_gpu, self.device, stage=1)
+                            hidden = training.translate(
+                                self.translator, LOOPED, prepared, interface)
+                            cache, _ = interface.write_prefix(
+                                prepared.doc_ids, hidden, prepared.header_cache,
+                                prepared.doc.target_positions)
+                            after = torch.tensor(sample.target.after_ids, device=self.device)
+                            start = len(prepared.header_ids) + int(prepared.doc_ids.numel())
+                            translated = interface.greedy(
+                                cache, after, start, max_new_tokens=max_new_tokens,
+                                eos_token_ids=eos)
+                            native_ids = torch.tensor(
+                                sample.target.header_ids + sample.target.doc_ids
+                                + sample.target.after_ids, device=self.device)
+                            native = interface.generate(
+                                native_ids, max_new_tokens=max_new_tokens, eos_token_ids=eos)
+                            del prepared, hidden, cache
+                            bucket = qa_long if rid in long_ids else qa_short
+                            for arm, ids in (("translated", translated), ("native", native)):
+                                text = tokenizer.decode(ids, skip_special_tokens=True)
+                                entry = bucket.setdefault(key, {}).setdefault(
+                                    arm, {"f1": [], "hit": []})
+                                entry["f1"].append(se_prompts.token_f1(text, row["answer"]))
+                                entry["hit"].append(
+                                    se_prompts.normalize_text(row["answer"])
+                                    in se_prompts.normalize_text(text))
+                        del rows_gpu
+            finally:
+                if swap:
+                    interface.model.to("cpu")
+                    torch.cuda.empty_cache()
+
+        def summarize_qa(bucket):
+            return {key: {arm: {"f1": round(sum(v["f1"]) / len(v["f1"]), 4),
+                                "hit": round(sum(v["hit"]) / len(v["hit"]), 4),
+                                "n": len(v["f1"])} for arm, v in arms.items()}
+                    for key, arms in bucket.items()}
+
+        report = {
+            "step": self.step, "docs": self.docs_seen, "stage": self.stage, "eval": True,
+            "loss": {k: round(sum(v) / len(v), 5) for k, v in totals.items()},
+            "qa": summarize_qa(qa_short),
+            "seconds": round(time.perf_counter() - started, 1),
+        }
+        if qa_long:
+            report["qa_long"] = summarize_qa(qa_long)
+        return report
+
+    def save(self, folder, *, snapshot=False):
+        torch = self.torch
+        state = {name: value.detach().cpu() for name, value in
+                 self.checkpoints.source_state(self.translator, LOOPED).items()}
+        torch.save({"source": state, "optimizer": self.optimizer.state_dict(),
+                    "step": self.step, "docs": self.docs_seen, "stage": self.stage},
+                   f"{folder}/latest.pt")
+        if snapshot:
+            torch.save(state, f"{folder}/source-{LOOPED}-step{self.step}.pt")
+        runs.commit()
+
+    def resume(self, folder):
+        path = Path(folder) / "latest.pt"
+        if not path.exists():
+            return False
+        saved = self.torch.load(path, map_location="cpu")
+        if saved["stage"] != self.stage:
+            raise ValueError(f"{folder} holds stage {saved['stage']}, not {self.stage}")
+        self.checkpoints.load_source_state(self.translator, LOOPED, saved["source"])
+        self.optimizer.load_state_dict(saved["optimizer"])
+        self.step = int(saved["step"])
+        self.docs_seen = int(saved.get("docs", self.step * self.batch_size))
+        return True
+
+
 def _log(handle, record):
     line = json.dumps(record)
     print(line, flush=True)
@@ -565,11 +1009,13 @@ def train_run(name: str, stage: int = 1, steps: int = 17000, targets: str = ",".
               lr: float | None = None, warmup: int | None = None, schedule: str | None = None,
               weight_decay: float = 1e-3, clip: float = 1.0, eval_every: int = 1000,
               save_every: int = 500, snapshot_every: int = 2000, init: str = "",
-              eval_rows: int = 60, seed: int = 0, stop_at: int = 0,
-              direction: str = "send") -> str:
+              init_file: str = "", eval_rows: int = 60, seed: int = 0, stop_at: int = 0,
+              direction: str = "send", data_dir: str = DATA,
+              max_doc_tokens: int = 8192) -> str:
     """Stage 1 defaults: lr 3e-4, 300 warmup steps, cosine; stage 2: lr 1e-5, 50 warmup
     steps, constant (the released checkpoint's recipe). ``init``: a run name whose latest
-    source weights start this run (stage 2 from stage 1). ``stop_at``: pause at this step
+    source weights start this run (stage 2 from stage 1); ``init_file``: explicit path under
+    ``/runs/`` (e.g. ``ink-s2/state-step1500.pt``). ``stop_at``: pause at this step
     (saved; the schedule still spans ``steps``, so rerunning the same name resumes it).
     ``direction``: ``send`` trains Inkling's source weights against the receivers in
     ``targets``; ``receive`` trains Inkling's receiver head from the senders in ``targets``
@@ -585,27 +1031,33 @@ def train_run(name: str, stage: int = 1, steps: int = 17000, targets: str = ",".
     folder.mkdir(parents=True, exist_ok=True)
     part = "source" if direction == "send" else "target"
     init_state = None
-    if init:
-        init_state = torch.load(Path("/runs") / init / "latest.pt", map_location="cpu")[part]
+    if init_file:
+        saved = torch.load(Path("/runs") / init_file, map_location="cpu")
+        init_state = saved.get(part, saved)
+    elif init:
+        saved = torch.load(Path("/runs") / init / "latest.pt", map_location="cpu")
+        init_state = saved.get(part, saved)
     if direction == "receive" and targets == ",".join(TARGETS):
         targets = ",".join(SENDERS)
     kind = Trainer if direction == "send" else ReceiverTrainer
     trainer = kind(targets.split(","), stage=stage, lr=lr, warmup=warmup, steps=steps,
                    schedule=schedule, weight_decay=weight_decay, clip=clip,
-                   init_state=init_state)
+                   init_state=init_state, max_doc_tokens=max_doc_tokens)
     resumed = trainer.resume(folder)
-    train_rows = _load_rows("train.jsonl")
+    train_rows = _load_rows("train.jsonl", data_dir)
     if stage == 2:  # distillation needs answers; every prepared row has one
         train_rows = [row for row in train_rows if row["answer"]]
-    held_out = _load_rows("eval.jsonl")[:eval_rows]
+    held_out = _load_rows("eval.jsonl", data_dir)[:eval_rows]
     order = random.Random(seed).sample(range(len(train_rows)), len(train_rows))
     with open(folder / "log.jsonl", "a") as handle:
         _log(handle, {"start": True, "name": name, "stage": stage, "steps": steps,
-                      "direction": direction,
+                      "direction": direction, "data_dir": data_dir,
+                      "max_doc_tokens": max_doc_tokens,
+                      "gpu": torch.cuda.get_device_name(0),
                       "targets": trainer.targets, "lr": lr, "warmup": warmup,
                       "schedule": schedule, "resumed_at": trainer.step if resumed else None,
-                      "init": init or None, "trainable": sum(p.numel() for p in
-                                                             trainer.trainable)})
+                      "init": init_file or init or None,
+                      "trainable": sum(p.numel() for p in trainer.trainable)})
         runs.commit()
         if trainer.step == 0:
             _log(handle, trainer.evaluate(held_out))
@@ -706,9 +1158,121 @@ def smoke():
 
 
 @app.local_entrypoint()
+def prepare_long(train_rows: int = 12000, seed: int = 1, out_dir: str = "/runs/data-long"):
+    print(prepare_long_data.remote(train_rows, seed, out_dir))
+
+
+@app.function(image=image, gpu="H100", volumes=VOLUMES, secrets=SECRETS,
+              timeout=24 * 60 * 60, memory=262144)
+def train_run_single(name: str, stage: int = 2, steps: int = 625,
+                     targets: str = "ministral3-8b,qwen3-14b,ministral3-14b",
+                     lr: float = 2e-5, warmup: int = 25, schedule: str = "constant",
+                     weight_decay: float = 1e-3, clip: float = 1.0, eval_every: int = 125,
+                     save_every: int = 125, snapshot_every: int = 125,
+                     init_file: str = "ink-s2/state-step1500.pt", eval_rows: int = 60,
+                     seed: int = 0, stop_at: int = 250, data_dir: str = "/runs/data-long",
+                     max_doc_tokens: int = 12288, batch_size: int = 4,
+                     source_chunk: int = 64, skip_init_eval: bool = False) -> str:
+    """Phase-batched sender training on ONE GPU (e.g. 1x H100 80 GB). ``steps`` are optimizer
+    steps of ``batch_size`` docs each (e.g. 250 steps x 4 = 1,000 docs; 625 steps = 2,500 docs)."""
+
+    import gc
+
+    import torch
+
+    folder = Path("/runs") / name
+    folder.mkdir(parents=True, exist_ok=True)
+    init_state = None
+    if init_file:
+        saved = torch.load(Path("/runs") / init_file, map_location="cpu")
+        init_state = saved.get("source", saved)
+    trainer = SingleGPUTrainer(
+        targets.split(","), stage=stage, lr=lr, warmup=warmup, steps=steps, schedule=schedule,
+        weight_decay=weight_decay, clip=clip, init_state=init_state,
+        max_doc_tokens=max_doc_tokens, batch_size=batch_size, source_chunk=source_chunk)
+    resumed = trainer.resume(folder)
+    train_rows = _load_rows("train.jsonl", data_dir)
+    if stage == 2:
+        train_rows = [row for row in train_rows if row["answer"]]
+    held_out = _load_rows("eval.jsonl", data_dir)[:eval_rows]
+    order = random.Random(seed).sample(range(len(train_rows)), len(train_rows))
+
+    with open(folder / "log.jsonl", "a") as handle:
+        _log(handle, {"start": True, "single_gpu": True, "name": name, "stage": stage,
+                      "steps": steps, "batch_size": batch_size, "source_chunk": source_chunk,
+                      "resident_receivers": trainer.resident_receivers,
+                      "data_dir": data_dir, "max_doc_tokens": max_doc_tokens,
+                      "gpu": torch.cuda.get_device_name(0), "targets": trainer.targets,
+                      "lr": lr, "warmup": warmup, "schedule": schedule,
+                      "resumed_at": trainer.step if resumed else None,
+                      "init": init_file or None,
+                      "trainable": sum(p.numel() for p in trainer.trainable)})
+        runs.commit()
+        if trainer.step == 0 and not skip_init_eval:
+            _log(handle, trainer.evaluate(held_out))
+            runs.commit()
+        end = min(steps, stop_at) if stop_at else steps
+        while trainer.step < end:
+            docs_remaining = (end - trainer.step) * batch_size
+            chunk_n = min(source_chunk, docs_remaining)
+            cursor = trainer.docs_seen
+            chunk_rows = [train_rows[order[(cursor + i) % len(order)]] for i in range(chunk_n)]
+            t_src = time.perf_counter()
+            extracted = trainer.extract_source_rows(chunk_rows)
+            _log(handle, {"source_chunk": len(extracted),
+                          "source_seconds": round(time.perf_counter() - t_src, 2),
+                          "at_step": trainer.step})
+            for i in range(0, len(extracted), batch_size):
+                if trainer.step >= end:
+                    break
+                batch = extracted[i : i + batch_size]
+                record = trainer.train_batch(batch)
+                if record is not None:
+                    _log(handle, record)
+                if trainer.step % save_every == 0:
+                    trainer.save(folder, snapshot=trainer.step % snapshot_every == 0)
+                if trainer.step % eval_every == 0:
+                    _log(handle, trainer.evaluate(held_out))
+                    runs.commit()
+            del extracted
+            gc.collect()
+        trainer.save(folder, snapshot=True)
+        if trainer.step % eval_every:
+            final = trainer.evaluate(held_out)
+            _log(handle, final)
+        else:
+            final = {"step": trainer.step, "docs": trainer.docs_seen, "stage": stage, "done": True}
+    runs.commit()
+    del trainer
+    gc.collect()
+    torch.cuda.empty_cache()
+    return json.dumps(final)
+
+
+@app.local_entrypoint()
+def train_single(name: str = "ink-s2-long", stage: int = 2, steps: int = 625,
+                 targets: str = "ministral3-8b,qwen3-14b,ministral3-14b",
+                 init_file: str = "ink-s2/state-step1500.pt", eval_every: int = 125,
+                 stop_at: int = 250, save_every: int = 125, snapshot_every: int = 125,
+                 data_dir: str = "/runs/data-long", max_doc_tokens: int = 12288,
+                 batch_size: int = 4, source_chunk: int = 64, gpu: str = "H200",
+                 lr: float = 2e-5, schedule: str = "constant", skip_init_eval: bool = False):
+    print(train_run_single.with_options(gpu=gpu).remote(
+        name, stage=stage, steps=steps, targets=targets, lr=lr, schedule=schedule,
+        eval_every=eval_every, save_every=save_every, snapshot_every=snapshot_every,
+        init_file=init_file, stop_at=stop_at, data_dir=data_dir,
+        max_doc_tokens=max_doc_tokens, batch_size=batch_size, source_chunk=source_chunk,
+        skip_init_eval=skip_init_eval))
+
+
+@app.local_entrypoint()
 def train(name: str, stage: int = 1, steps: int = 17000, targets: str = ",".join(TARGETS),
-          init: str = "", eval_every: int = 1000, stop_at: int = 0, direction: str = "send",
-          eval_rows: int = 60, save_every: int = 500):
-    print(train_run.remote(name, stage=stage, steps=steps, targets=targets, init=init,
-                           eval_every=eval_every, stop_at=stop_at, direction=direction,
-                           eval_rows=eval_rows, save_every=save_every))
+          init: str = "", init_file: str = "", eval_every: int = 1000, stop_at: int = 0,
+          direction: str = "send", eval_rows: int = 60, save_every: int = 500,
+          snapshot_every: int = 2000, data_dir: str = DATA, max_doc_tokens: int = 8192,
+          gpu: str = GPU, lr: float | None = None, schedule: str | None = None):
+    print(train_run.with_options(gpu=f"{gpu}:2").remote(
+        name, stage=stage, steps=steps, targets=targets, init=init, init_file=init_file,
+        eval_every=eval_every, stop_at=stop_at, direction=direction, eval_rows=eval_rows,
+        save_every=save_every, snapshot_every=snapshot_every, data_dir=data_dir,
+        max_doc_tokens=max_doc_tokens, lr=lr, schedule=schedule))
