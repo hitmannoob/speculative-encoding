@@ -142,12 +142,14 @@ def encode_memories(name: str, lengths: str = "8192,16384,32768", per_length: in
 
 @app.function(image=vllm_image, gpu=GPU, volumes=VOLUMES, secrets=SECRETS,
               timeout=3 * 60 * 60, memory=262144)
-def serve_receiver(name: str, receiver: str, engine_from: str = "swarm/swarm-1") -> str:
+def serve_receiver(name: str, receiver: str, engine_from: str = "swarm/swarm-1",
+                   out_tag: str = "") -> str:
     import os
     import subprocess
 
     folder = Path("/runs/xmodel") / name
-    out = folder / f"serve-{receiver}.json"
+    suffix = f"-{out_tag}" if out_tag else ""
+    out = folder / f"serve-{receiver}{suffix}.json"
     subprocess.run(["/repo/.venv/bin/python", "/repo/scripts/swarm_xmodel_serve.py",
                     "--folder", str(folder), "--receiver", receiver,
                     "--engine", str(Path("/runs") / engine_from / receiver / "engine.json"),
@@ -160,32 +162,42 @@ def serve_receiver(name: str, receiver: str, engine_from: str = "swarm/swarm-1")
 
 @app.function(image=encode_image, volumes=VOLUMES, timeout=8 * 60 * 60, cpu=2, memory=8192)
 def orchestrate(name: str, receivers: str = "ministral3-8b,qwen3-14b", gpu: str = GPU,
-                skip_encode: bool = False) -> str:
+                skip_encode: bool = False, out_tag: str = "") -> str:
     if not skip_encode:
         encode_memories.with_options(gpu=gpu).remote(name, receiver=receivers.split(",")[0])
     names = receivers.split(",")
     served = {r: json.loads(t) for r, t in zip(names, serve_receiver.with_options(
-        gpu=gpu).starmap([(name, r) for r in names]))}
+        gpu=gpu).starmap([(name, r, "swarm/swarm-1", out_tag) for r in names]))}
     summary = {}
     for receiver, report in served.items():
         for group, g in report["groups"].items():
             q = g["questions"]
             summary.setdefault(receiver, {})[group] = {
+                "gpu": report.get("gpu"),
+                "writer": report.get("writer"),
                 "doc_tokens": g["doc_tokens"], "questions": q,
+                "text_seconds": g["text_seconds"],
+                "xmodel_seconds": g["xmodel_seconds"],
+                "sample_seconds_inside": g.get("sample_seconds_inside"),
+                "decoder_seconds_inside": g.get("decoder_seconds_inside"),
+                "writer_seconds_inside": g.get("writer_seconds_inside"),
                 "text_gpu_s_per_question": round(g["text_seconds"] / q, 4),
                 "xmodel_gpu_s_per_question": round(g["xmodel_seconds"] / q, 4),
                 "xmodel_vs_text": round(g["xmodel_seconds"] / g["text_seconds"], 2),
+                "peak_gb": g.get("peak_gb"),
                 "text_correct": g["text_correct"], "xmodel_correct": g["xmodel_correct"],
                 "translated_in_vllm": g.get("translated", 0)}
     runs.reload()
-    (Path("/runs/xmodel") / name / "summary.json").write_text(json.dumps(summary, indent=2))
+    suffix = f"-{out_tag}" if out_tag else ""
+    (Path("/runs/xmodel") / name / f"summary{suffix}.json").write_text(
+        json.dumps(summary, indent=2))
     runs.commit()
     return json.dumps(summary, indent=2)
 
 
 @app.local_entrypoint()
 def detached(name: str = "xmodel-1", receivers: str = "ministral3-8b,qwen3-14b",
-             gpu: str = GPU, skip_encode: bool = False):
+             gpu: str = GPU, skip_encode: bool = False, out_tag: str = ""):
     """One remote call, so ``modal run --detach`` survives a dropped client."""
 
-    print(orchestrate.remote(name, receivers, gpu, skip_encode))
+    print(orchestrate.remote(name, receivers, gpu, skip_encode, out_tag))

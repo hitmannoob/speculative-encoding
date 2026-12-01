@@ -442,7 +442,7 @@ def decode_states(direction, doc, chunk, timings=None, memory=None):
                 rows = doc.source_rows[source_start:source_end].to(device, direction.rows_dtype)
                 part, _ = encoder(direction.source, rows, state)
             else:
-                part = memory[source_start:source_end].to(device)
+                part = memory[source_start:source_end].to(device, non_blocking=True)
             if timings is not None:
                 D.synchronize(device)
                 timings["encoder_s"] = timings.get("encoder_s", 0.0) + time.perf_counter() - started
@@ -686,17 +686,26 @@ class EncodedMemory:
             raise ValueError(
                 "memory was encoded with different translator weights (fingerprint mismatch)")
 
-    def sample(self, target_tokenizer, config, *, question: str = "") -> se_prompts.Sample:
+    def sample(self, target_tokenizer, config, *, question: str = "",
+               target_rendered: se_prompts.Rendered | None = None) -> se_prompts.Sample:
         """The document's sample for a target tokenizer: ``prompts.make_sample(kind="task")``'s
         result, with the stored source side in place of re-tokenizing with the source tokenizer
-        (the two are equal)."""
+        (the two are equal). Pass ``target_rendered`` (from an earlier ``prompts.render``) to
+        skip redundant target tokenization."""
 
         row = se_prompts.chat_row(
             "api", "document", self.document, question=question, role=self.role)
         source = se_prompts.Rendered(
             list(self.source_header_ids), list(self.source_doc_ids),
             [tuple(span) for span in self.source_doc_spans], [])
-        target = se_prompts.render(target_tokenizer, row, document=self.document, target_text=None)
+        if target_rendered is None:
+            target = se_prompts.render(
+                target_tokenizer, row, document=self.document, target_text=None)
+        else:
+            target = se_prompts.Rendered(
+                list(target_rendered.header_ids), list(target_rendered.doc_ids),
+                list(target_rendered.doc_spans), list(target_rendered.after_ids),
+                list(target_rendered.target_ids))
         target.target_ids = target.target_ids[: config["max_target_tokens"]]
         if not target.doc_ids or not target.continuation_ids:
             raise ValueError("empty document after target tokenization")

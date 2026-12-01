@@ -366,6 +366,17 @@ class CrossModelRegistry:
             if name is not None:
                 STORE.pop(name, None)
 
+    def evict_name(self, name: str, target: str) -> None:
+        """Drop a resident translated prefix by its ``STORE`` name (used by ``evict_after_load``
+        once vLLM's paged KV cache has copied it)."""
+
+        with self._lock:
+            STORE.pop(name, None)
+            for entry in self.documents.values():
+                if entry.translated.get(target) == name:
+                    entry.translated.pop(target, None)
+                    break
+
     @staticmethod
     def _anchor(prefix: TargetPrefix) -> int:
         return min(len(prefix.ids), prefix.header_tokens + ANCHOR)
@@ -502,6 +513,7 @@ class CrossModelKVConnector(TranslatedKVConnector):
         extra = dict(getattr(transfer, "kv_connector_extra_config", None) or {})
         self.target = extra.get("target") or vllm_config.model_config.model
         self.partial = bool(extra.get("partial", False)) and self.allow_partial_matches
+        self.evict_after_load = bool(extra.get("evict_after_load", False))
         self.registry = REGISTRY
         self._matched: dict[str, tuple[str, int]] = {}  # request id -> (STORE name, tokens)
         # Requests waiting for a background decode: their match, so the scheduler's repeated
@@ -528,6 +540,11 @@ class CrossModelKVConnector(TranslatedKVConnector):
             tokens = len(prompt) - 1
         if tokens <= num_computed_tokens:  # vLLM's own prefix cache (same cache_salt) holds it
             return 0, False
+        # If vLLM's prefix cache already holds every complete block of the prefix (leaving only a
+        # partial tail smaller than one block) and the translated tensor is no longer in STORE,
+        # let vLLM prefill those few tail tokens instead of re-translating the whole document.
+        if match.state == "memory" and (tokens - num_computed_tokens) < self._block_size:
+            return 0, False
         try:
             name = self.registry.ensure_translated(match.key, self.target)
         except Exception:  # the decode failed (kept in registry.errors): prefill natively
@@ -550,6 +567,17 @@ class CrossModelKVConnector(TranslatedKVConnector):
         # The parent's pending load: build_connector_meta turns it into a load of [start, tokens).
         start = tokens - num_external_tokens
         self._pending[request.request_id] = {"inject": name, "tokens": tokens, "start": start}
+
+    def start_load_kv(self, forward_context, **kwargs):
+        loads = self._get_connector_metadata().loads
+        super().start_load_kv(forward_context, **kwargs)
+        if self.evict_after_load and loads:
+            still_needed = (
+                {name for name, _ in self._matched.values()}
+                | {params["inject"] for params in self._pending.values()})
+            for name in {item[0] for item in loads}:
+                if name not in still_needed:
+                    self.registry.evict_name(name, self.target)
 
 
 try:
@@ -593,7 +621,7 @@ except ImportError:  # vLLM without MultiConnector
 
 def engine_overrides(
     target: str, *, hybrid: bool, tier: str | None = None, partial: bool = False,
-    tier_config: dict | None = None) -> dict:
+    tier_config: dict | None = None, evict_after_load: bool = False) -> dict:
     """``vllm.LLM`` keyword overrides (``vllm_engine.llm_kwargs(..., **overrides)``) serving
     ``target`` with cross-model reuse: ``kv_transfer_config`` and, when needed, the hybrid-manager
     switch.
@@ -609,7 +637,10 @@ def engine_overrides(
         "kv_connector": "HybridCrossModelKVConnector" if hybrid else "CrossModelKVConnector",
         "kv_connector_module_path": __name__,
         "kv_role": "kv_both",
-        "kv_connector_extra_config": {"target": target, "partial": bool(partial) and not hybrid},
+        "kv_connector_extra_config": {
+            "target": target, "partial": bool(partial) and not hybrid,
+            "evict_after_load": bool(evict_after_load),
+        },
     }
     if tier is None:
         return {"kv_transfer_config": KVTransferConfig(**own)}
