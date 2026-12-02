@@ -154,19 +154,19 @@ Retention (receiver accuracy from Inkling's translated cache / from the document
 grading, paired, step 1500; HotpotQA + SQuAD validation, BoolQ, RACE, QuALITY, 16k-token
 HotpotQA):
 
-| Receiver | trained against | retention |
-|---|---|---|
-| Ministral 3 8B | yes | 95% |
-| Qwen3 14B | yes | 94% |
-| Qwen3.5 9B | no | 95% |
-| Gemma 3 12B | no | 90% |
-| Gemma 4 12B | no | 89% |
-| Ministral 3 14B | no | 87% |
+| Receiver | trained against | step 1500 | + long-doc step 250 |
+|---|---|---|---|
+| Ministral 3 8B | yes | 95% | — |
+| Qwen3 14B | yes | 94.0% | **95.7%** |
+| Qwen3.5 9B | no | 95% | — |
+| Gemma 3 12B | no | 90% | — |
+| Gemma 4 12B | no | 89.4% | **90.4%** |
+| Ministral 3 14B | step 250 | 86.7% | **87.1%** |
 
-Pooled: 92.5% (1,690 / 1,827). The released 128x compressor works on Inkling's translated
-cache unchanged (QuALITY, ~5.6k tokens kept as ~44: 87-91% of the full translated cache). Not
-measured: documents past 16k tokens; speed (on an RTX PRO 6000 with Hugging Face prefill,
-translation did not beat an 8B receiver reading 8k-32k tokens itself).
+Pooled at step 1500: 92.5% (1,690 / 1,827); 250 additional phase-batched single-GPU long-doc QA
+distillation steps (`scripts/train_inkling.py::train_single`, 2.5k–10k docs on 1x H200) lifted
+every re-evaluated receiver. The released 128x compressor works on Inkling's translated cache
+unchanged (QuALITY, ~5.6k tokens kept as ~44: 87-91% of the full translated cache).
 
 ### The other direction: Inkling 2 Mini as a receiver
 
@@ -192,6 +192,37 @@ receive` (3,000 cache-fit steps, then 1,000 distillation steps). Strict paired e
 
 Pooled: 98.1% (836 / 852); no sender differs significantly from Inkling reading the document.
 BoolQ is the one task with a consistent small loss (44-47 vs 49 of 50).
+
+### Serving Inkling 2 Mini natively in vLLM (both directions)
+
+Hugging Face dequantizes Inkling 2 Mini to 52.8 GiB of bf16 and runs eager attention (~18s at
+32k tokens). Three vLLM-native serving modules bring Inkling to full bidirectional parity inside
+vLLM with zero duplicate Hugging Face models on the GPU:
+
+- **vLLM-native K/V-only receiver writer (`serving/vllm_writer.py`).** `VLLMCacheWriter`
+  replaces HF `write_prefix` inside `CrossModelKVConnector`, reading the receiver's already-loaded
+  vLLM weights (`input_layernorm`, K/V slice of `qkv_proj`, optional `k_norm`, `rotary_emb`) with
+  `evict_after_load=True` and sub-block tail guards. `Qwen3 14B` fits on a single 80 GB H100
+  (75.7 GB peak vs OOM before) and runs **1.91x faster** end-to-end at 32k on H100 (`4.15s` vs
+  `7.94s` text, 4 docs x 4 Qs) and **2.59x faster** on RTX PRO 6000 (`5.62s` vs `14.54s` text).
+- **Inkling as a vLLM sender (`serving/vllm_looped.py`).** `VLLMLoopedSource` wraps the official
+  `vllm/vllm-openai:inkling-2-mini` engine (Blackwell: RTX PRO 6000 / B200; Hopper falls back to
+  HF via `--sender-backend hf`) and hooks `Inkling2LoopModel._run_layer` to copy all 49 streams
+  into pinned host RAM during native `FLASH_ATTN` + `INKLING_SCONV_SWA` + NVFP4/MXFP8 MoE prefill:
+  **23.9 GB peak VRAM** (17.6 GiB weights) and **`0.38s` (8k) / `0.80s` (16k) / `1.72s` (32k)**
+  steady-state (**10.5x faster** than HF, +130 ms capture overhead). Despite NVFP4/MXFP8 experts
+  vs HF bf16 training, `step250` achieves **46/46 (100%) QA hit agreement** with HF bf16 on
+  `Qwen3 14B` (37/46 hits, 100% retention vs native, 0 disagreements, 0 retraining). Wired into
+  `scripts/swarm_xmodel.py` (`--sender-backend vllm`).
+- **Inkling as a vLLM receiver (`serving/vllm_looped_target.py`).** `VLLMLoopedCacheWriter`
+  projects Inkling's `UnifiedHead` one visit at a time (~150 MB transient VRAM at 32k) and
+  launches Inkling's Triton `_attn_prologue_kernel` (`FUSE_QR=False`) to write all 48 paged KV
+  caches and 48 `INKLING_SCONV_SWA` short-conv caches **in-place** into vLLM's prefix cache
+  (64-token block aligned, leaving 4-67 real tail tokens so `ATTN`/`MLP` conv states refresh
+  natively). On 1x RTX PRO 6000 (**24.7 GB peak**): **6/6 exact character match** on native
+  self-check, **`0.079s` (8k, 4.52x) / `0.139s` (16k, 5.37x) / `0.262s` (32k, 6.09x)** vs native
+  vLLM Inkling prefill (`1.595s` at 32k), and **21/26 vs 19/26 native (110.5% retention)** on
+  `Qwen3 14B -> vLLM Inkling` (6 contract + 10 short + 10 long 6k-10k unseen QA, `recv-s2` head).
 
 ## Smaller GPUs
 
@@ -226,7 +257,7 @@ Read in this order:
 | `speculative_encoding/handoff.py`, `prefix_ops.py` | encoding from token ids (relays); prefix algebra and key rotation |
 | `speculative_encoding/settings.py` | library switches; CUDA vs CPU/MPS |
 | `speculative_encoding/translator/` | `model` (the translator), `compressor`, `hf` (each model's HF interface), `fast_inference` and `kernels` (CUDA fast path) |
-| `speculative_encoding/serving/` | `hf_engine` (answer with HF), `vllm_engine` and `vllm_connector` (answer with vLLM), `transformers_compat` |
+| `speculative_encoding/serving/` | `hf_engine` (answer with HF), `vllm_engine`, `vllm_connector`, `vllm_writer` (vLLM-native K/V writer), `vllm_looped` and `vllm_looped_target` (bidirectional vLLM Inkling), `transformers_compat` |
 
 ## Provenance
 
