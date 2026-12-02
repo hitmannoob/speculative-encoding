@@ -159,14 +159,16 @@ HotpotQA):
 | Ministral 3 8B | yes | 95% | — |
 | Qwen3 14B | yes | 94.0% | **95.7%** |
 | Qwen3.5 9B | no | 95% | — |
-| Gemma 3 12B | no | 90% | — |
+| Llama 3.1 8B | no | — | **91.8%** *(93.5% on ≤8k)* |
 | Gemma 4 12B | no | 89.4% | **90.4%** |
+| Gemma 3 12B | no | 90% | — |
 | Ministral 3 14B | step 250 | 86.7% | **87.1%** |
 
-Pooled at step 1500: 92.5% (1,690 / 1,827); 250 additional phase-batched single-GPU long-doc QA
-distillation steps (`scripts/train_inkling.py::train_single`, 2.5k–10k docs on 1x H200) lifted
-every re-evaluated receiver. The released 128x compressor works on Inkling's translated cache
-unchanged (QuALITY, ~5.6k tokens kept as ~44: 87-91% of the full translated cache).
+All 7 catalog receivers measured (average **92.1%** across all 7 peers). 250 additional
+phase-batched single-GPU long-doc QA distillation steps (`scripts/train_inkling.py::train_single`,
+2.5k–10k docs on 1x H200) lifted every re-evaluated receiver. The released 128x compressor works
+on Inkling's translated cache unchanged (QuALITY, ~5.6k tokens kept as ~44: 87-91% of the full
+translated cache).
 
 ### The other direction: Inkling 2 Mini as a receiver
 
@@ -180,18 +182,24 @@ document tokens natively. On Inkling's own inputs the written K/V match its nati
 
 `checkpoints.add_target` adds an output head for Inkling (171.7M parameters); only it trains, from
 two frozen senders (Qwen3 14B, Ministral 3 8B): `scripts/train_inkling.py::train --direction
-receive` (3,000 cache-fit steps, then 1,000 distillation steps). Strict paired evaluation
-(`scripts/eval_inkling.py::receiver`, ~245 questions per sender):
+receive` (3,000 cache-fit steps, then 1,000 distillation steps). Strict paired evaluation across
+all 7 catalog senders (`scripts/eval_inkling.py::receiver` in HF for the first 4;
+`scripts/eval_inkling_receiver_vllm.py` in vLLM via `VLLMLoopedCacheWriter` for the remaining 3,
+exact same 245-question `RECEIVER_SUITE`, strictly injected `n=236` shown in parentheses):
 
-| Sender | trained with | retention | paired p |
-|---|---|---|---|
-| Qwen3 14B | yes | 99% | 0.69 |
-| Ministral 3 8B | yes | 98% | 0.44 |
-| Qwen3.5 9B | no | 99% | 0.83 |
-| Ministral 3 14B | no | 97% | 0.26 |
+| Sender | trained with | backend | retention | paired p |
+|---|---|---|---|---|
+| Qwen3 14B | yes | HF | **99%** | 0.69 |
+| Ministral 3 8B | yes | HF | **98%** | 0.44 |
+| Qwen3.5 9B | no | HF | **99%** | 0.83 |
+| Ministral 3 14B | no | HF | **97%** | 0.26 |
+| Llama 3.1 8B | no | vLLM | **96.3%** *(96.1% injected; 99.0% ≤8k)* | 0.10 |
+| Gemma 4 12B | no | vLLM | **96.3%** *(96.1% injected; 97.9% ≤8k)* | 0.12 |
+| Gemma 3 12B | no | vLLM | **94.4%** *(94.2% injected; 96.4% ≤8k)* | 0.017 |
 
-Pooled: 98.1% (836 / 852); no sender differs significantly from Inkling reading the document.
-BoolQ is the one task with a consistent small loss (44-47 vs 49 of 50).
+All **14 / 14** Inkling directions (7 senders + 7 receivers) are now empirically measured; all 7
+`Peer -> Inkling` directions land between **94.2% and 99%** (**97.0%** average, 6 of 7
+statistically indistinguishable from native Inkling).
 
 ### Serving Inkling 2 Mini natively in vLLM (both directions)
 
