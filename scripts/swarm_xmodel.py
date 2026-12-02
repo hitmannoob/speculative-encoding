@@ -54,6 +54,16 @@ vllm_image = (
           "VLLM_USE_FLASHINFER_SAMPLER": "0"})
     .add_local_file(HERE / "scripts" / "swarm_xmodel_serve.py", "/repo/scripts/swarm_xmodel_serve.py")
 )
+inkling_vllm_image = (
+    modal.Image.from_registry("vllm/vllm-openai:inkling-2-mini", add_python="3.12")
+    .entrypoint([])
+    .env({"HF_HOME": "/hf", "TOKENIZERS_PARALLELISM": "false",
+          "VLLM_ENABLE_V1_MULTIPROCESSING": "0", "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1",
+          "PYTHONPATH": "/repo"})
+    .add_local_dir(HERE / "speculative_encoding", "/repo/speculative_encoding")
+    .add_local_file(HERE / "scripts" / "swarm_xmodel_encode_vllm.py",
+                    "/repo/scripts/swarm_xmodel_encode_vllm.py")
+)
 weights = modal.Volume.from_name("inkling-2-mini-weights")
 hf_cache = modal.Volume.from_name("speculative-encoding-hf-cache", create_if_missing=True)
 runs = modal.Volume.from_name("speculative-encoding-runs", create_if_missing=True)
@@ -140,6 +150,34 @@ def encode_memories(name: str, lengths: str = "8192,16384,32768", per_length: in
                        for k, v in report["documents"].items()})
 
 
+@app.function(image=inkling_vllm_image, gpu="RTX-PRO-6000", volumes=VOLUMES, secrets=SECRETS,
+              timeout=60 * 60, memory=131072)
+def encode_memories_vllm(name: str, receiver: str = "qwen3-14b",
+                         inkling_state: str = "ink-s2-long/source-inkling2-mini-step250.pt") -> str:
+    """Encode ``raw_docs.json`` with Inkling 2 Mini running inside vLLM (Blackwell only)."""
+
+    import os
+    import subprocess
+
+    runs.reload()
+    folder = Path("/runs/xmodel") / name
+    subprocess.run(
+        ["/usr/bin/python3", "/repo/scripts/swarm_xmodel_encode_vllm.py",
+         "--folder", str(folder),
+         "--inkling-state", inkling_state,
+         "--receiver", receiver],
+        env=os.environ, check=True,
+    )
+    runs.commit()
+    hf_cache.commit()
+    report = json.loads((folder / "docs.json").read_text())
+    return json.dumps({
+        k: {x: v[x] for x in ("source_tokens", "sender_read_s", "encoder_s",
+                              "sender_read_and_encode_s") if x in v}
+        for k, v in report["documents"].items()
+    })
+
+
 @app.function(image=vllm_image, gpu=GPU, volumes=VOLUMES, secrets=SECRETS,
               timeout=3 * 60 * 60, memory=262144)
 def serve_receiver(name: str, receiver: str, engine_from: str = "swarm/swarm-1",
@@ -147,6 +185,7 @@ def serve_receiver(name: str, receiver: str, engine_from: str = "swarm/swarm-1",
     import os
     import subprocess
 
+    runs.reload()
     folder = Path("/runs/xmodel") / name
     suffix = f"-{out_tag}" if out_tag else ""
     out = folder / f"serve-{receiver}{suffix}.json"
@@ -163,14 +202,34 @@ def serve_receiver(name: str, receiver: str, engine_from: str = "swarm/swarm-1",
 @app.function(image=encode_image, volumes=VOLUMES, timeout=8 * 60 * 60, cpu=2, memory=8192)
 def orchestrate(name: str, receivers: str = "ministral3-8b,qwen3-14b", gpu: str = GPU,
                 skip_encode: bool = False, out_tag: str = "",
-                inkling_state: str = "ink-s2/state-step1500.pt") -> str:
+                inkling_state: str = "ink-s2-long/source-inkling2-mini-step250.pt",
+                sender_backend: str = "vllm", sender_gpu: str = "RTX-PRO-6000") -> str:
     if not skip_encode:
-        encode_memories.with_options(gpu=gpu).remote(
-            name, receiver=receivers.split(",")[0], inkling_state=inkling_state)
+        if sender_backend == "vllm":
+            folder = Path("/runs/xmodel") / name
+            folder.mkdir(parents=True, exist_ok=True)
+            docs = _documents([8192, 16384, 32768], 4, 4, 7)
+            (folder / "raw_docs.json").write_text(json.dumps(docs))
+            runs.commit()
+            encode_memories_vllm.with_options(gpu=sender_gpu).remote(
+                name, receiver=receivers.split(",")[0], inkling_state=inkling_state)
+        else:
+            encode_memories.with_options(gpu=sender_gpu).remote(
+                name, receiver=receivers.split(",")[0], inkling_state=inkling_state)
     names = receivers.split(",")
     served = {r: json.loads(t) for r, t in zip(names, serve_receiver.with_options(
         gpu=gpu).starmap([(name, r, "swarm/swarm-1", out_tag) for r in names]))}
-    summary = {}
+    runs.reload()
+    docs_report = json.loads((Path("/runs/xmodel") / name / "docs.json").read_text())
+    summary = {"sender": {
+        "backend": docs_report.get("sender_backend", "hf"),
+        "gpu": docs_report.get("gpu"),
+        "inkling_state": docs_report.get("inkling_state"),
+        "peak_gb": docs_report.get("peak_gb"),
+        "docs": {k: {x: v[x] for x in ("source_tokens", "sender_read_s", "encoder_s",
+                                       "sender_read_and_encode_s") if x in v}
+                 for k, v in docs_report.get("documents", {}).items()},
+    }}
     for receiver, report in served.items():
         for group, g in report["groups"].items():
             q = g["questions"]
@@ -189,7 +248,6 @@ def orchestrate(name: str, receivers: str = "ministral3-8b,qwen3-14b", gpu: str 
                 "peak_gb": g.get("peak_gb"),
                 "text_correct": g["text_correct"], "xmodel_correct": g["xmodel_correct"],
                 "translated_in_vllm": g.get("translated", 0)}
-    runs.reload()
     suffix = f"-{out_tag}" if out_tag else ""
     (Path("/runs/xmodel") / name / f"summary{suffix}.json").write_text(
         json.dumps(summary, indent=2))
@@ -200,7 +258,9 @@ def orchestrate(name: str, receivers: str = "ministral3-8b,qwen3-14b", gpu: str 
 @app.local_entrypoint()
 def detached(name: str = "xmodel-1", receivers: str = "ministral3-8b,qwen3-14b",
              gpu: str = GPU, skip_encode: bool = False, out_tag: str = "",
-             inkling_state: str = "ink-s2/state-step1500.pt"):
+             inkling_state: str = "ink-s2-long/source-inkling2-mini-step250.pt",
+             sender_backend: str = "vllm", sender_gpu: str = "RTX-PRO-6000"):
     """One remote call, so ``modal run --detach`` survives a dropped client."""
 
-    print(orchestrate.remote(name, receivers, gpu, skip_encode, out_tag, inkling_state))
+    print(orchestrate.remote(name, receivers, gpu, skip_encode, out_tag, inkling_state,
+                             sender_backend, sender_gpu))
