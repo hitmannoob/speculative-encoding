@@ -35,6 +35,19 @@ uv pip install einops fla-core==0.6.0 flash-linear-attention==0.6.0
 Without `causal-conv1d`, Transformers runs Qwen 3.5's short convolution in PyTorch: correct, a
 little slower. It has no wheel for this Torch (CUDA 13); building it needs a CUDA 13 `nvcc`.
 
+vLLM main also works (tested at `361f362033`, nightly 0.34.1rc1, Torch 2.14, with Qwen 3, Qwen 3.5
+and Gemma 3 targets), without the transformers patch (its transformers range includes 5.23):
+
+```bash
+git -C <vllm checkout> checkout 361f362033
+uv venv && VLLM_USE_PRECOMPILED=1 uv pip install -e <vllm checkout> --torch-backend=auto
+uv pip install transformers==5.23.0 einops fla-core==0.6.0 flash-linear-attention==0.6.0
+uv pip install -e . --no-deps
+```
+
+Then run the commands below with `uv run --no-sync` (a plain `uv run` syncs back to the 0.24
+lock).
+
 The released checkpoint is
 [`RampPublic/speculative-encoding`](https://huggingface.co/RampPublic/speculative-encoding)
 on the Hugging Face Hub: the translator (`translator/`, all seven models) and the 128x
@@ -132,6 +145,32 @@ answers = answer_vllm("encoded/", max_model_len=40960)          # vLLM in a subp
   `Encoded.load_folder(folder)` reads every item.
 - **Prefix algebra.** `prefix_ops` concatenates separately encoded documents, extends a
   served prefix with native tokens and truncates.
+
+## Speed
+
+Time to first token, native prefill vs answering from a translated cache, with the source's reading and the
+translator's encoder output done ahead of time (`encode_memory`, kept on the GPU with `memory.to("cuda")`):
+
+| 1x H200, released translator | 32k tokens | 128k tokens |
+|---|---|---|
+| ministral3-8b -> qwen3-14b (full attention) | 2.17 s -> 0.45 s (4.8x) | 17.9 s -> 1.82 s (9.9x) |
+| qwen3-14b -> qwen3.5-9b (gated delta) | 0.92 s -> 0.72 s (1.3x) | 4.98 s -> 2.82 s (1.8x) |
+
+Translated = translation (fastest of 5 runs) + first token with the prefix injected into vLLM. Reproduce with
+`examples/benchmark_ttft.py`, or on a Baseten GPU:
+
+```bash
+HF_SECRET=<secret> ACCELERATOR=H200 SOURCE=ministral3-8b TARGET=qwen3-14b BENCHMARK="--tokens 32768,131072" \
+  uvx truss train push run_on_baseten.py --job-name speculative-encoding-ttft
+```
+
+- Full-attention targets write the cache straight from each layer's frozen K/V projections, and hybrid targets
+  (Gemma 3 / 4, Qwen 3.5) stream it through their attention and gated-delta layers; neither runs the target model.
+  Requests with compressed caches still build the target's HF cache, which the compressors score against.
+- The fast-inference defaults are the paper's timing settings (`PMT_FAST_FUSED_GLUE`, `PMT_FAST_GLUE_TUNE`,
+  `PMT_FAST_TILED_ATTENTION`; set one to `0` to turn it off). Tiled attention stays off for Ministral 3 targets.
+  The first call on a new length compiles and tunes, so time from the second.
+- The target's header is built once per encoder, and a stored memory tokenizes the document for each target once.
 
 ## Adding a source after training: Inkling 2 Mini
 
@@ -256,6 +295,7 @@ Read in this order:
 | File | What |
 |---|---|
 | `examples/quickstart_cpu.py` | the whole flow on CPU with tiny random models |
+| `examples/benchmark_ttft.py` | time to first token, native vs translated |
 | `speculative_encoding/api.py` | `SpeculativeEncoder`, `MultiTargetEncoder`, `Encoded`, `answer_vllm` |
 | `speculative_encoding/cli.py` | `split`, `encode`, `answer` |
 | `speculative_encoding/encode.py` | the encode stage: translator direction, cache writers, KVzip selection, stored encoder output |

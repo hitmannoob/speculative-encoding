@@ -26,14 +26,16 @@ import torch
 
 @dataclass(frozen=True)
 class Settings:
+    # The paper's timing runs had all three on (same math; set to 0 to turn one off).
     # Fast path (levels >= 5): tiled window attention instead of FlashAttention-2 with one
-    # sequence per token. Off for Ministral 3 targets in the paper runs (the kernel
-    # faulted on some 128k shapes).
-    tiled_attention: bool = False  # PMT_FAST_TILED_ATTENTION=1
+    # sequence per token. ``SpeculativeEncoder`` turns it off for Ministral 3 targets, as the
+    # paper runs did (the kernel faulted on some 128k shapes).
+    tiled_attention: bool = True  # PMT_FAST_TILED_ATTENTION
     # Fast path (levels >= 4): fused norm / residual / gate glue kernels.
-    fused_glue: bool = False  # PMT_FAST_FUSED_GLUE=1
-    # With fused glue: let Inductor tune its kernels' launch configurations.
-    glue_tune: bool = False  # PMT_FAST_GLUE_TUNE=1
+    fused_glue: bool = True  # PMT_FAST_FUSED_GLUE
+    # With fused glue: let Inductor tune its kernels' launch configurations (a longer first
+    # compile).
+    glue_tune: bool = True  # PMT_FAST_GLUE_TUNE
     # Eval harness (ShardedTranslator.kv): translate documents longer than this many target
     # tokens in serial shards (0: whole).
     translate_chunk: int = 0  # PMT_TRANSLATE_CHUNK
@@ -51,9 +53,9 @@ class Settings:
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "Settings":
         env = os.environ if environ is None else environ
         return cls(
-            tiled_attention=env.get("PMT_FAST_TILED_ATTENTION", "0") == "1",
-            fused_glue=env.get("PMT_FAST_FUSED_GLUE", "0") == "1",
-            glue_tune=env.get("PMT_FAST_GLUE_TUNE", "0") == "1",
+            tiled_attention=env.get("PMT_FAST_TILED_ATTENTION", "1") == "1",
+            fused_glue=env.get("PMT_FAST_FUSED_GLUE", "1") == "1",
+            glue_tune=env.get("PMT_FAST_GLUE_TUNE", "1") == "1",
             translate_chunk=int(env.get("PMT_TRANSLATE_CHUNK", "0")),
             source_chunk=int(env.get("PMT_SOURCE_CHUNK", "32768")),
             gdn_full_module=env.get("PMT_GDN_FULL_MODULE") == "1",

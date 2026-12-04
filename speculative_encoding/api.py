@@ -52,7 +52,8 @@ class Encoded:
 
     target: str
     arm: str  # "full", or "c16" / "c64" / "c128"
-    # CPU tensor [layers, 2, tokens, kv_heads, head_dim], or a dict for hybrid targets
+    # tensor [layers, 2, tokens, kv_heads, head_dim], or a dict for hybrid targets; where
+    # encode(prefix_device=...) put it (default the CPU)
     prefix: Any
     # header + document ids (full), or header + kept slot ids (compressed)
     prefix_ids: list[int]
@@ -250,10 +251,16 @@ class SpeculativeEncoder:
 
         key, target = self.target_key, self.target
         if target is None:
-            self.reader = self.writer = self.engine = None
+            self.reader = self.writer = self.kv_writer = self.engine = None
         else:
             self.hybrid = not target.all_full_attention
             self.writer = E.HybridWriter(target, self.device) if self.hybrid else None
+            self.kv_writer = E.kv_writer(target, self.level)
+            # False: write every prefix with ModelInterface.write_prefix (the reference path).
+            self.fast_write = True
+            # The target's header (its chat-template preamble before the document) is the
+            # same for every document: its native cache, K/V and layer inputs are built once.
+            self._headers = {}
             spec = CATALOG.get(key)  # None: an injected, non-catalog model
             options = (
                 E.engine_options(target, target, key, key).get("target", {})
@@ -386,7 +393,7 @@ class SpeculativeEncoder:
     @torch.no_grad()
     def encode(self, document: str | None = None, *, questions=(), ratios=(),
                source_rows: torch.Tensor | None = None, memory: EncodedMemory | None = None,
-               return_scores: bool | int = False) -> EncodedDocument:
+               return_scores: bool | int = False, prefix_device="cpu") -> EncodedDocument:
         """The full translated cache of ``document``, and one compressed cache per
         (question, ratio).
 
@@ -396,7 +403,12 @@ class SpeculativeEncoder:
         ``return_scores``: each compressed item's meta also gets the scores its slots were
         selected by, one per target document token: ``True`` the full vector
         (``selection_scores``), an int ``k`` the top ``k`` (``selection_top``). Slots and
-        prefixes are the same either way."""
+        prefixes are the same either way.
+        ``prefix_device``: where the returned prefixes live: ``"cpu"`` (default; pageable,
+        copied through two small pinned staging buffers), ``"pinned"`` (pinned CPU memory, which
+        the vLLM connector uploads asynchronously, but which torch keeps cached after the
+        prefix is freed), or ``"cuda"`` (left on the GPU for a vLLM engine in this process,
+        outside its ``gpu_memory_utilization`` budget; no copy)."""
 
         if return_scores is not False and not (
                 return_scores is True or (isinstance(return_scores, int) and return_scores > 0)):
@@ -417,7 +429,7 @@ class SpeculativeEncoder:
             rows = None
         offset = 0 if document is None else len(document) - len(str(document).lstrip())
         return self._encode_sample(sample, rows, questions, ratios, memory, return_scores,
-                                   char_offset=offset)
+                                   char_offset=offset, prefix_device=prefix_device)
 
     @torch.no_grad()
     def encode_ids(self, ids, *, text: str | None = None, spans=None, questions=(), ratios=(),
@@ -474,9 +486,33 @@ class SpeculativeEncoder:
             raise ValueError(f"compressed items are keyed by row_id and {row_ids} repeat one: "
                              "pass a distinct row_id to question()")
 
+    def _header(self, header, part):
+        """The header's native ``"cache"`` (``native_prefix``), its ``"kv"``
+        (``KVWriter.header``) or its ``"inputs"`` (layer inputs and positions, for
+        ``HybridWriter.start``), built once per header."""
+
+        found = self._headers.setdefault(tuple(header), {})
+        if part not in found:
+            device, ids = self.device, torch.tensor(header, device=self.device, dtype=torch.long)
+            if part == "cache":
+                found[part] = self.target.native_prefix(ids)
+            elif part == "kv":
+                found[part] = self.kv_writer.header(self._header(header, "cache"))
+            else:
+                hidden = self.target.layer_inputs(ids).to(device) if len(header) else None
+                found[part] = (hidden, torch.arange(len(header), device=device))
+        return found[part]
+
     def _encode_sample(self, sample, source_rows, questions, ratios, memory,
-                       return_scores=False, char_offset=0) -> EncodedDocument:
+                       return_scores=False, char_offset=0, prefix_device="cpu") -> EncodedDocument:
         header, device, target = list(sample.target.header_ids), self.device, self.target
+        if device.type == "cuda" and self.level >= 5:
+            from speculative_encoding.translator import fast_inference
+
+            # The paper runs kept tiled attention off for Ministral 3 targets (it faulted on
+            # some 128k shapes); switching recompiles, so only when it changes.
+            fast_inference.set_tiled_attention(
+                settings.current().tiled_attention and not self.target_key.startswith("ministral3"))
         doc = se_prompts.document_tensors(sample, source_rows, self.reader, device)
         del source_rows
         try:
@@ -488,28 +524,66 @@ class SpeculativeEncoder:
                 f"{self.chunk} ran out of GPU memory; a smaller chunk (e.g. chunk="
                 f"{max(1024, self.chunk // 2)}) needs less memory and gives identical output"
             ) from error
-        header_cache = target.native_prefix(torch.tensor(header, device=device))
-        doc_ids = torch.tensor(sample.target.doc_ids, device=device)
-        head, cache = self.translator.head(self.target_key), header_cache
-        for first in range(0, states.shape[0], self.write_chunk):
-            last = min(states.shape[0], first + self.write_chunk)
-            with settings.autocast(device):
-                hidden = head(states[first:last])
-            positions = doc.target_positions[first:last].to(device)
-            cache, _ = target.write_prefix(doc_ids[first:last], hidden.to(target.dtype), cache,
-                                           positions)
-            del hidden
-        full = E.prefix_from_cache(target, cache, len(header) + states.shape[0])
-        doc_states = full if self.hybrid else None
-        if self.hybrid:
-            full_prefix = full
+        fast_full = self.fast_write and self.kv_writer is not None
+        fast_hybrid = self.fast_write and self.hybrid and not ratios
+        # The header's HF cache: for write_prefix and the compressors only.
+        header_cache = (self._header(header, "cache")
+                        if ratios or not (fast_full or fast_hybrid) else None)
+        head, cache, full = self.translator.head(self.target_key), header_cache, None
+        if fast_full:
+            # Full attention: K/V straight from the frozen projections (no target forward).
+            header_kv = self._header(header, "kv")
+            empty = tuple(part[..., :0, :] for part in header_kv)
+            parts = []
+            for first in range(0, states.shape[0], self.write_chunk):
+                last = min(states.shape[0], first + self.write_chunk)
+                with settings.autocast(device):
+                    hidden = head(states[first:last])
+                positions = doc.target_positions[first:last].to(device)
+                parts.append(self.kv_writer.prefix(hidden, positions,
+                                                   header_kv if first == 0 else empty))
+                del hidden
+            full_prefix = torch.cat(parts, dim=2)
+            del parts
+            # The compressors score questions against an HF cache of the full prefix.
+            cache = E.cache_from_prefix(target, full_prefix) if ratios else None
+            doc_states = None
+        elif fast_hybrid:
+            # Hybrid target: the prefix streamed through the writer (K/V, sliding windows,
+            # gated-delta states; no target forward), one translator chunk per call as the
+            # paper's timing did. The compressors still score against write_prefix's HF cache
+            # (below).
+            header_hidden, header_positions = self._header(header, "inputs")
+            self.writer.start(header_hidden, header_positions, len(header) + states.shape[0])
+            for first in range(0, states.shape[0], self.chunk):
+                last = min(states.shape[0], first + self.chunk)
+                with settings.autocast(device):
+                    hidden = head(states[first:last])
+                self.writer.add(hidden, doc.target_positions[first:last].to(device))
+                del hidden
+            full_prefix = doc_states = self.writer.finish()
+            cache = None
         else:
-            full_prefix = torch.stack([full["kv"][layer] for layer in sorted(full["kv"])])
+            doc_ids = torch.tensor(sample.target.doc_ids, device=device)
+            for first in range(0, states.shape[0], self.write_chunk):
+                last = min(states.shape[0], first + self.write_chunk)
+                with settings.autocast(device):
+                    hidden = head(states[first:last])
+                positions = doc.target_positions[first:last].to(device)
+                cache, _ = target.write_prefix(doc_ids[first:last], hidden.to(target.dtype),
+                                               cache, positions)
+                del hidden
+            full = E.prefix_from_cache(target, cache, len(header) + states.shape[0])
+            doc_states = full if self.hybrid else None
+            if self.hybrid:
+                full_prefix = full
+            else:
+                full_prefix = torch.stack([full["kv"][layer] for layer in sorted(full["kv"])])
         common = dict(target=self.target_key, header_tokens=len(header),
                       doc_tokens=len(sample.target.doc_ids), engine=self.engine)
         meta = {"source": self.source_key, "source_doc_tokens": len(sample.source.doc_ids)}
         result = EncodedDocument(Encoded(
-            arm="full", prefix=E.prefix_to(full_prefix, "cpu"),
+            arm="full", prefix=self._served(full_prefix, prefix_device),
             prefix_ids=header + list(sample.target.doc_ids), questions=list(questions),
             meta=meta, **common))
         # Character spans of the target document tokens, in the caller's string (the
@@ -543,13 +617,25 @@ class SpeculativeEncoder:
                         item_meta["selection_top"] = {"positions": top.indices.tolist(),
                                                       "scores": top.values.tolist()}
                 result.compressed[(question["row_id"], ratio)] = Encoded(
-                    arm=f"c{ratio:g}", prefix=E.prefix_to(prefix, "cpu"), questions=[question],
+                    arm=f"c{ratio:g}", prefix=self._served(prefix, prefix_device), questions=[question],
                     prefix_ids=header + [int(sample.target.doc_ids[i]) for i in kept],
                     meta=item_meta, **common)
                 del prefix
         del states, cache, header_cache, doc, full, doc_states, full_prefix
         settings.empty_cache(device)
         return result
+
+    def _served(self, prefix, where):
+        """``prefix`` where ``encode(prefix_device=...)`` asks: ``"cpu"`` pageable CPU memory
+        through pinned staging buffers, ``"pinned"`` pinned CPU memory (``E.prefix_offload``),
+        any other device as ``E.prefix_to``."""
+
+        if where in ("cpu", "pinned"):
+            return E.prefix_offload(prefix, pinned=where == "pinned")
+        prefix = E.prefix_to(prefix, where)
+        # Done before returning: a consumer on another stream (the vLLM connector) reads it.
+        settings.synchronize(self.device)
+        return prefix
 
     def answer_hf(self, encoded: Encoded, questions=None, *, native: bool = False,
                   **kwargs) -> list[dict]:
@@ -575,7 +661,7 @@ class SpeculativeEncoder:
     def release(self) -> None:
         """Free the GPU (translator, target, source, compressors), e.g. for vLLM."""
 
-        for name in ("translator", "target", "source", "reader", "writer", "direction",
+        for name in ("translator", "target", "source", "reader", "writer", "kv_writer", "_headers", "direction",
                      "compressors"):
             if hasattr(self, name):
                 delattr(self, name)

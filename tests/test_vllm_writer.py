@@ -193,6 +193,7 @@ def test_connector_skips_subblock_tail_retranslation(monkeypatch):
 
     cfg = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=16),
+        compilation_config=SimpleNamespace(static_forward_context={}),
         model_config=SimpleNamespace(model="tgt"),
         kv_transfer_config=SimpleNamespace(
             kv_connector_extra_config={"target": "tgt", "evict_after_load": True}),

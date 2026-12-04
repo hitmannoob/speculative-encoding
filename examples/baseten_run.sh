@@ -7,6 +7,7 @@
 #   QUESTION      the question (default: one about the sample)
 #   SOURCE, TARGET (default qwen3-14b -> llama31-8b); COMPRESSOR=128 also answers from a 128x cache (for long
 #                 documents: the 2k-token sample would keep about 16 tokens)
+#   BENCHMARK     instead: time to first token, native vs translated (examples/benchmark_ttft.py; its arguments)
 #   HF_TOKEN      read access to the gated catalog models (Llama, Gemma), from a Baseten secret
 set -euo pipefail
 
@@ -26,6 +27,22 @@ case "$SOURCE,$TARGET" in *qwen35*)  # Qwen 3.5's linear-attention kernels (READ
   uv pip install einops fla-core==0.6.0 flash-linear-attention==0.6.0 ;;
 esac
 
+if [[ -n ${BENCHMARK:-} ]]; then
+  # examples/benchmark_ttft.py on PG-19 test books (BENCHMARK: its extra arguments, e.g. "--tokens 32768,131072
+  # --released").
+  uv run --with pyarrow python - <<'EOF'
+import pyarrow.parquet as pq
+from huggingface_hub import hf_hub_download
+path = hf_hub_download("emozilla/pg19-test", "data/test-00000-of-00001-29a571947c0b5ccc.parquet", repo_type="dataset")
+books = pq.read_table(path, columns=["text"]).column("text").to_pylist()
+text = "\n\n".join(sorted(books, key=len, reverse=True)[:2])  # the two longest books
+open("/tmp/pg19.txt", "w").write(text)
+print(f"benchmark document: {len(text)} characters")
+EOF
+  run() { uv run python examples/benchmark_ttft.py --source "$SOURCE" --target "$TARGET" --document /tmp/pg19.txt $BENCHMARK "$@"; }
+  run --out /tmp/ttft.json
+  exit 0
+fi
 if [[ -n ${DOCUMENT_URL:-} ]]; then
   uv run python -c 'import sys, urllib.request; text = urllib.request.urlopen(sys.argv[1]).read().decode("utf-8", "replace"); open("/tmp/document.txt", "w").write(text[:int(sys.argv[2])])' \
     "$DOCUMENT_URL" "$DOCUMENT_CHARS"

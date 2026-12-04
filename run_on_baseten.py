@@ -15,7 +15,7 @@ import os
 from truss.base.truss_config import AcceleratorSpec
 from truss_train import Compute, Image, Runtime, SecretReference, TrainingJob, TrainingProject, definitions
 
-PASSED = ("SOURCE", "TARGET", "DOCUMENT", "DOCUMENT_URL", "DOCUMENT_CHARS", "QUESTION", "COMPRESSOR")
+PASSED = ("SOURCE", "TARGET", "DOCUMENT", "DOCUMENT_URL", "DOCUMENT_CHARS", "QUESTION", "COMPRESSOR", "BENCHMARK")
 
 training_project = TrainingProject(
     name=os.environ.get("PROJECT", "speculative-encoding"),

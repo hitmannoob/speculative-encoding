@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import contextvars
 from dataclasses import dataclass, field
+import ctypes
+import threading
+
 import torch
 from speculative_encoding.translator.hf import ModelInterface, _base_attention, copy_cache
 import copy
@@ -180,6 +183,9 @@ def score(interface: ModelInterface, cache, start, stop, probe_ids, position,
 # ---- Translator direction and cache writes -----------------------------------------------------
 # Writing a target's KV cache from the translator, and the translator's direction.
 #
+# * ``KVWriter`` (full-attention targets): the translator's per-layer target hidden states
+#   -> every layer's frozen input norm + K/V projection (+ K norm) in batched matmuls, then
+#   RoPE; the served prefix the paper's timings measure.
 # * ``HybridWriter`` (sliding-window / gated-delta targets): the translator's per-layer
 #   target hidden states -> the target's own input norm + K/V projection (+ K norm) + RoPE;
 #   ``prefix_from_cache`` / ``cache_from_prefix`` convert between served prefixes and HF
@@ -264,6 +270,204 @@ class HybridWriter:
         else:  # Gemma 4: one tensor, [B, T, heads, D]
             keys = self._apply(keys, cos, sin, unsqueeze_dim=2)
         return keys[0], values[0]
+
+    # Streaming a whole translated prefix, chunk by chunk (the paper's timed hybrid writer):
+    # ``start`` (the header's native layer inputs, the prefix length), ``add`` per chunk of
+    # layer inputs, ``finish`` -> the served dict. Attention layers write only K/V (sliding
+    # layers only their last window); a gated-delta layer runs its own projections, conv and
+    # delta rule up to its state, carried across chunks. ``ModelInterface.write_prefix`` gives
+    # the same prefix by running the target's whole decoder (a native prefill).
+
+    def start(self, header_hidden, header_positions, total):
+        """A new prefix of ``total`` tokens; ``header_hidden`` ``[h, layers, width]`` the
+        header's native layer inputs (``ModelInterface.layer_inputs``) at ``header_positions``."""
+
+        self.total, self.seen = int(total), 0
+        self.parts = {index: [] for index, kind in self.kinds.items() if kind != "linear"}
+        self.cache = self.interface.new_cache()  # gated-delta states only
+        if header_hidden is not None and header_hidden.shape[0]:
+            self.add(header_hidden.to(self.device), header_positions.to(self.device))
+
+    def add(self, hidden, positions):
+        """The next ``hidden`` ``[tokens, layers, width]`` (layer inputs) at ``positions``."""
+
+        tokens = hidden.shape[0]
+        keep = max(0, self.total - self.window - self.seen)  # sliding: rows inside the last window
+        dtype = self.interface.dtype
+        for index, kind in self.kinds.items():
+            if kind == "sliding" and keep >= tokens:
+                continue
+            rows = slice(keep, None) if kind == "sliding" else slice(None)
+            x = self.norms[index](hidden[rows, index].to(dtype).unsqueeze(0))
+            if kind == "linear" and D.current().gdn_full_module:
+                self.modules[index](hidden_states=x, cache_params=self.cache)  # the reference
+            elif kind == "linear":
+                self._linear_state(index, x)
+            else:
+                keys, values = self._layer_kv(index, x, positions[rows])
+                self.parts[index].append(torch.stack((keys, values)))
+        self.seen += tokens
+
+    def _linear_state(self, index, x):
+        """A gated-delta layer's conv and recurrent states after ``x`` (normed inputs
+        [1, T, width]), carried in ``self.cache``: HF's ``forward`` up to the state update with
+        the same kernels, without what only feeds the layer's output (z projection, gated norm,
+        out_proj), which the prefix never reads."""
+
+        import torch.nn.functional as F
+
+        module = self.modules[index]
+        hf = sys.modules[type(module).__module__]
+        tokens, layer = x.shape[1], module.layer_idx
+        mixed = module.in_proj_qkv(x).transpose(1, 2)
+        mixed = self.cache.update_conv_state(
+            mixed, layer, conv_kernel_size=module.conv_kernel_size)
+        mixed = hf.causal_conv1d_fn(
+            mixed, module.conv1d.weight.squeeze(1), module.conv1d.bias,
+            activation=module.activation)
+        mixed = mixed[:, :, -tokens:].transpose(1, 2)
+        query, key, value = torch.split(
+            mixed, [module.key_dim, module.key_dim, module.value_dim], dim=-1)
+        query = query.reshape(1, tokens, -1, module.head_k_dim)
+        key = key.reshape(1, tokens, -1, module.head_k_dim)
+        value = value.reshape(1, tokens, -1, module.head_v_dim)
+        beta = module.in_proj_b(x).sigmoid()
+        g = -module.A_log.float().exp() * F.softplus(module.in_proj_a(x).float() + module.dt_bias)
+        initial = self.cache.get_recurrent_state(layer, state_idx=0)
+        _, state = hf.torch_chunk_gated_delta_rule(
+            query, key, value, g=g, beta=beta, initial_state=initial,
+            output_final_state=True, use_qk_l2norm_in_kernel=True)
+        self.cache.update_recurrent_state(state, layer)
+
+    def finish(self):
+        """The served dict (``prefix_from_cache``'s layout) of the prefix streamed so far."""
+
+        from speculative_encoding.translator.hf import _state_tensors
+
+        assert self.seen == self.total, (self.seen, self.total)
+        out = {"tokens": self.total, "kv": {}, "kv_first": {}, "conv": {}, "ssm": {}}
+        for index, parts in self.parts.items():
+            kv = torch.cat(parts, dim=1)
+            if self.kinds[index] == "sliding":
+                kv = kv[:, -self.window:]
+            out["kv"][index], out["kv_first"][index] = kv, self.total - kv.shape[1]
+        for index, kind in self.kinds.items():
+            if kind == "linear":
+                layer = self.cache.layers[index]
+                out["conv"][index] = _state_tensors(layer, "conv_states")[0][0]
+                out["ssm"][index] = _state_tensors(layer, "recurrent_states")[0][0]
+        del self.parts, self.cache
+        return out
+
+
+# Llama-style RMSNorms (weight * normalized input in the input dtype; Mistral / Ministral 3 are
+# the same math) with bias-free K/V projections: what ``KVWriter`` stacks.
+_KV_RMS_NORMS = ("LlamaRMSNorm", "Qwen3RMSNorm", "GraniteRMSNorm", "MistralRMSNorm",
+                 "Ministral3RMSNorm")
+
+
+def stack_kv_weights(layers):
+    """Every layer's frozen input norm, K/V projections and optional K norm, stacked for
+    ``project_kv`` (``None`` unless every layer fits ``_KV_RMS_NORMS``)."""
+
+    attentions = [layer.self_attn for layer in layers]
+    norms = [layer.input_layernorm for layer in layers]
+    k_norms = [getattr(attention, "k_norm", None) for attention in attentions]
+    supported = (
+        all(type(norm).__name__ in _KV_RMS_NORMS for norm in norms)
+        and all(getattr(a, "v_proj", None) is not None for a in attentions)
+        and all(a.k_proj.bias is None and a.v_proj.bias is None for a in attentions)
+        and (all(norm is None for norm in k_norms)
+             or all(type(norm).__name__ in _KV_RMS_NORMS for norm in k_norms))
+        and len({norm.variance_epsilon for norm in norms}) == 1)
+    if not supported:
+        return None
+    with torch.no_grad():
+        return {
+            "norm": torch.stack([norm.weight for norm in norms]),
+            "eps": norms[0].variance_epsilon,
+            "k": torch.stack([a.k_proj.weight for a in attentions]).transpose(1, 2).contiguous(),
+            "v": torch.stack([a.v_proj.weight for a in attentions]).transpose(1, 2).contiguous(),
+            "head_dim": attentions[0].head_dim,
+            "k_norm": (None if k_norms[0] is None
+                       else torch.stack([norm.weight for norm in k_norms])),
+            "k_eps": None if k_norms[0] is None else k_norms[0].variance_epsilon,
+        }
+
+
+def _rms(x, eps):
+    """Hugging Face Llama-style RMSNorm without the gain: computed in FP32, returned in the
+    input dtype."""
+
+    return (x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)).to(x.dtype)
+
+
+def project_kv(stacked, hidden):
+    """Every layer's K (K-normed, pre-RoPE) and V as batched matmuls over ``hidden``
+    ``[tokens, layers, width]``: ``[layers, 1, kv_heads, tokens, head_dim]`` each."""
+
+    x = stacked["norm"][:, None, :] * _rms(hidden, stacked["eps"]).transpose(0, 1)
+    keys = torch.bmm(x, stacked["k"]).unflatten(-1, (-1, stacked["head_dim"]))
+    values = torch.bmm(x, stacked["v"]).unflatten(-1, (-1, stacked["head_dim"]))
+    if stacked["k_norm"] is not None:
+        keys = stacked["k_norm"][:, None, None, :] * _rms(keys, stacked["k_eps"])
+    return keys.transpose(1, 2).unsqueeze(1), values.transpose(1, 2).unsqueeze(1)
+
+
+class KVWriter:
+    """The served prefix of a full-attention target, straight from the translator's per-layer
+    target hidden states: each layer's frozen input norm, K/V projections (+ K norm) and RoPE,
+    all layers at once. ``ModelInterface.write_prefix`` gives the same K/V by running the
+    target's whole decoder over the document (every layer's attention and MLP: a native
+    prefill); this reads only what the cache holds. Compiled at fast-inference levels >= 3.
+    Build it with ``kv_writer`` (``None`` for targets it does not cover)."""
+
+    def __init__(self, interface, stacked, level):
+        self.interface, self.stacked = interface, stacked
+        self.project = project_kv
+        if level >= 3:
+            from speculative_encoding.translator import fast_inference
+
+            self.project = fast_inference._compiled(project_kv)
+
+    def header(self, header_cache):
+        """The header's native K/V ``([layers, 1, kv_heads, tokens, head_dim],) * 2`` from
+        ``interface.native_prefix`` (empty header: zero tokens)."""
+
+        layers = list(getattr(header_cache, "layers", []))
+        if layers and getattr(layers[0], "keys", None) is not None:
+            return (torch.stack([layer.keys for layer in layers]),
+                    torch.stack([layer.values for layer in layers]))
+        config = self.interface.config
+        dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+        empty = torch.zeros(len(self.interface.layers), 1, int(config.num_key_value_heads), 0,
+                            int(dim), device=self.stacked["k"].device, dtype=self.interface.dtype)
+        return empty, empty
+
+    def prefix(self, hidden, positions, header):
+        """``[layers, 2, header + tokens, kv_heads, head_dim]`` post-RoPE (vLLM's layout) for
+        ``hidden`` ``[tokens, layers, width]`` at ``positions``, after ``header`` (pass an
+        empty header for every chunk after the first)."""
+
+        from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
+
+        keys, values = self.project(self.stacked, hidden.to(self.interface.dtype))
+        cos, sin = self.interface.decoder.rotary_emb(keys, positions.view(1, -1))
+        keys, _ = apply_rotary_pos_emb(keys, keys, cos, sin)
+        header_keys, header_values = header
+        keys = torch.cat((header_keys, keys.to(header_keys.dtype)), dim=-2)
+        values = torch.cat((header_values, values.to(header_values.dtype)), dim=-2)
+        return torch.stack((keys[:, 0].transpose(1, 2), values[:, 0].transpose(1, 2)), dim=1)
+
+
+def kv_writer(interface, level):
+    """A ``KVWriter`` for a full-attention target whose layers fit ``stack_kv_weights``, else
+    ``None`` (the caller writes with ``ModelInterface.write_prefix``)."""
+
+    if not interface.all_full_attention:
+        return None
+    stacked = stack_kv_weights(list(interface.decoder.layers))
+    return None if stacked is None else KVWriter(interface, stacked, level)
 
 
 def prefix_from_cache(interface, cache, total):
@@ -392,6 +596,109 @@ def prefix_to(prefix, device, non_blocking=False):
         return value.to(device, non_blocking=non_blocking) if torch.is_tensor(value) else value
 
     return {key: {index: move(value) for index, value in part.items()}
+            if isinstance(part, dict) else part for key, part in prefix.items()}
+
+
+_COPY = {}  # CUDA device -> (side stream, two pinned staging buffers, lock)
+_COPY_LOCK = threading.Lock()
+_STAGING_BYTES = 64 << 20
+_THREADED_COPY_BYTES = 8 << 20
+
+
+def _copier(device):
+    with _COPY_LOCK:
+        if device not in _COPY:
+            buffers = [torch.empty(_STAGING_BYTES, dtype=torch.uint8, pin_memory=True)
+                       for _ in range(2)]
+            _COPY[device] = torch.cuda.Stream(device), buffers, threading.Lock()
+        return _COPY[device]
+
+
+def _to_cpu_staged(values, stream, buffers):
+    """CUDA tensors ``values`` copied into new pageable CPU tensors through the pinned staging
+    ``buffers``, packed back to back: the device fills one buffer while the host empties the
+    other. The host copies large pieces with torch (threaded: first touches of new pages are
+    the slow part) and small ones with a plain memmove (torch's threaded copy costs a few
+    milliseconds per call)."""
+
+    outs = [torch.empty(value.shape, dtype=value.dtype) for value in values]
+    pending, slots, turn, used = [], [], 0, 0
+
+    def drain():
+        event, copies = pending.pop(0)
+        event.synchronize()
+        for dst, src in copies:
+            if dst.numel() >= _THREADED_COPY_BYTES:
+                dst.copy_(src)
+            else:
+                ctypes.memmove(dst.data_ptr(), src.data_ptr(), dst.numel())
+
+    def flush():
+        nonlocal slots, turn, used
+        if slots:
+            event = torch.cuda.Event()
+            event.record(stream)
+            pending.append((event, slots))
+            slots, turn, used = [], turn + 1, 0
+            if len(pending) == len(buffers):
+                drain()  # the next buffer must be empty before it is filled again
+
+    for value, out in zip(values, outs):
+        with torch.cuda.stream(stream):
+            src = value.contiguous().view(-1).view(torch.uint8)
+        dst = out.view(-1).view(torch.uint8)
+        start = 0
+        while start < src.numel():
+            buffer = buffers[turn % len(buffers)]
+            length = min(src.numel() - start, buffer.numel() - used)
+            with torch.cuda.stream(stream):
+                buffer[used:used + length].copy_(src[start:start + length], non_blocking=True)
+            slots.append((dst[start:start + length], buffer[used:used + length]))
+            start, used = start + length, used + length
+            if used == buffer.numel():
+                flush()
+    flush()
+    while pending:
+        drain()
+    return outs
+
+
+def prefix_offload(prefix, *, pinned=False):
+    """``prefix`` (tensor or ``HybridWriter`` dict) copied to CPU memory on a side stream, after
+    the current stream's work. Pageable by default, through two fixed 64 MiB pinned staging
+    buffers (about the pinned copy's speed, without pinning the prefix); ``pinned=True``:
+    straight into pinned memory, which the vLLM connector uploads asynchronously, but which
+    torch's host allocator rounds up to a power of two and keeps cached. The host waits only
+    for the side stream. CPU prefixes come back as they are; other devices (MPS) use
+    ``prefix_to``."""
+
+    tensors = [prefix] if torch.is_tensor(prefix) else [
+        value for part in prefix.values() if isinstance(part, dict)
+        for value in part.values() if torch.is_tensor(value)]
+    devices = {tensor.device for tensor in tensors if tensor.device.type != "cpu"}
+    if not devices:
+        return prefix
+    if any(device.type != "cuda" for device in devices) or len(devices) > 1:
+        return prefix_to(prefix, "cpu")
+    (device,) = devices
+    stream, buffers, lock = _copier(device)
+
+    def pin(value):
+        host = torch.empty(value.shape, dtype=value.dtype, pin_memory=True)
+        with torch.cuda.stream(stream):
+            host.copy_(value, non_blocking=True)
+        return host
+
+    with lock:
+        stream.wait_stream(torch.cuda.current_stream(device))
+        copied = iter([pin(value) for value in tensors] if pinned
+                      else _to_cpu_staged(tensors, stream, buffers))
+        stream.synchronize()
+    if torch.is_tensor(prefix):
+        return next(copied)
+    # the same walk as ``tensors`` above, so the copies line up
+    return {key: {index: next(copied) if torch.is_tensor(value) else value
+                  for index, value in part.items()}
             if isinstance(part, dict) else part for key, part in prefix.items()}
 
 
@@ -636,12 +943,20 @@ def translator_fingerprint(translator, source: str) -> str:
 
     from speculative_encoding.translator.model import _key
 
-    encoder, digest = translator.encoder, hashlib.sha256()
-    for table in (encoder.states[_key(source)], encoder.gains[_key(source)]):
-        digest.update(
-            table.detach().to("cpu", torch.bfloat16).contiguous().view(torch.int16)
-            .numpy().tobytes())
-    return digest.hexdigest()[:16]
+    encoder = translator.encoder
+    tables = (encoder.states[_key(source)], encoder.gains[_key(source)])
+    # Computed once per set of weights: the key changes if a table is replaced or written in
+    # place (``Tensor._version``).
+    key = (source,) + tuple((table.data_ptr(), table._version) for table in tables)
+    cached = encoder.__dict__.setdefault("_fingerprints", {})
+    if key not in cached:
+        digest = hashlib.sha256()
+        for table in tables:
+            digest.update(
+                table.detach().to("cpu", torch.bfloat16).contiguous().view(torch.int16)
+                .numpy().tobytes())
+        cached[key] = digest.hexdigest()[:16]
+    return cached[key]
 
 
 @dataclass
@@ -660,6 +975,17 @@ class EncodedMemory:
     role: str = "system"  # the chat role the document was rendered in (``prompts.chat_row``)
     fingerprint: str = ""  # translator_fingerprint at encode time
     meta: dict = field(default_factory=dict)
+    # ``sample`` per (target tokenizer, config, question): the target-side tokenization depends
+    # only on the document, so it is done once.
+    _samples: dict = field(default_factory=dict, repr=False, compare=False)
+
+    def to(self, device) -> "EncodedMemory":
+        """This memory with its tensor on ``device`` (e.g. kept on the GPU between requests, as
+        a server does: ``encode(memory=...)`` then copies nothing from the host)."""
+
+        import dataclasses
+
+        return dataclasses.replace(self, memory=self.memory.to(device))
 
     @property
     def tokens(self) -> int:
@@ -690,8 +1016,18 @@ class EncodedMemory:
                target_rendered: se_prompts.Rendered | None = None) -> se_prompts.Sample:
         """The document's sample for a target tokenizer: ``prompts.make_sample(kind="task")``'s
         result, with the stored source side in place of re-tokenizing with the source tokenizer
-        (the two are equal). Pass ``target_rendered`` (from an earlier ``prompts.render``) to
-        skip redundant target tokenization."""
+        (the two are equal). Cached per tokenizer, ``max_target_tokens`` and question. Pass
+        ``target_rendered`` (from an earlier ``prompts.render``) to skip redundant target
+        tokenization on the first call."""
+
+        key = (target_tokenizer, config["max_target_tokens"], question)
+        if key not in self._samples:
+            self._samples[key] = self._sample(
+                target_tokenizer, config, question, target_rendered=target_rendered)
+        return copy.copy(self._samples[key])
+
+    def _sample(self, target_tokenizer, config, question,
+                target_rendered: se_prompts.Rendered | None = None):
 
         row = se_prompts.chat_row(
             "api", "document", self.document, question=question, role=self.role)
@@ -723,7 +1059,7 @@ class EncodedMemory:
 
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        memory = self.memory if dtype is None else self.memory.to(dtype)
+        memory = (self.memory if dtype is None else self.memory.to(dtype)).to("cpu")
         info = {
             "source": self.source, "document": self.document,
             "source_header_ids": list(self.source_header_ids),
