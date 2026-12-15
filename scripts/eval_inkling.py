@@ -682,13 +682,22 @@ def _summary(results):
     return tasks
 
 
+def _suite_path(run, receiver, state_file, frozen_suite=""):
+    if frozen_suite:
+        suite = Path(frozen_suite)
+        return suite.parent / f"{suite.stem}-{run}-{_tag(state_file)}-{receiver}.jsonl"
+    return Path(f"/runs/{run}/suite-{_tag(state_file)}-{receiver}.jsonl")
+
+
 @app.function(image=image, gpu=GPU, volumes=VOLUMES, secrets=SECRETS, timeout=4 * 60 * 60,
               memory=196608, max_containers=3)
 def suite_receiver(run: str, receiver: str, state_file: str, counts: dict,
-                   seed: int = 2026) -> str:
+                   seed: int = 2026, frozen_suite: str = "", native_run: str = "",
+                   native_state_file: str = "") -> str:
     """The suite for one receiver: per-question results appended to
     ``/runs/<run>/suite-<state>-<receiver>.jsonl`` (committed as it goes, so a stopped run
-    keeps what it answered) and the summary returned."""
+    keeps what it answered) and the summary returned. With a frozen suite, store
+    results alongside it and optionally reuse a paired run's native answers."""
 
     import os
 
@@ -696,10 +705,22 @@ def suite_receiver(run: str, receiver: str, state_file: str, counts: dict,
 
     os.environ.setdefault("UT_BF16_CACHE_TOLERANCE", "6e-2")  # see qa_receiver
     started = time.perf_counter()
+    reference = {}
+    if frozen_suite:
+        runs.reload()
+        rows = [json.loads(line) for line in Path(frozen_suite).read_text().splitlines()]
+        if native_run:
+            native_path = _suite_path(native_run, receiver, native_state_file or state_file,
+                                      frozen_suite)
+            reference = {r["id"]: r for r in map(json.loads, native_path.read_text().splitlines())}
+            if [(r["task"], r["id"], r["gold"]) for r in rows] != [
+                    (r["task"], r["id"], r["gold"]) for r in reference.values()]:
+                raise ValueError("Native run does not match the frozen suite")
+    else:
+        rows = _suite_rows(counts, seed)
     enc, level, step = _encoder(run, receiver, state_file)
     enc.chunk = 8192  # translator tokens per call: bounded memory beside Inkling at 32k
-    rows = _suite_rows(counts, seed)
-    path = Path(f"/runs/{run}/suite-{_tag(state_file)}-{receiver}.jsonl")
+    path = _suite_path(run, receiver, state_file, frozen_suite)
     done = set()
     if path.exists():
         done = {json.loads(line)["id"] for line in path.read_text().splitlines()}
@@ -715,6 +736,9 @@ def suite_receiver(run: str, receiver: str, state_file: str, counts: dict,
                 doc = enc.encode(row["document"], questions=[question])
                 record["doc_tokens"] = doc.full.doc_tokens
                 for arm, native in (("translated", False), ("native", True)):
+                    if native and "native" in reference.get(row["id"], {}):
+                        record[arm] = reference[row["id"]][arm]
+                        continue
                     text = enc.answer_hf(doc.full, [question], native=native)[0]["text"]
                     record[arm] = {"reply": text.strip()[:200], **_grade(row, text)}
                 del doc
@@ -730,8 +754,11 @@ def suite_receiver(run: str, receiver: str, state_file: str, counts: dict,
     report = {"job": "suite", "run": run, "receiver": receiver, "state": _tag(state_file),
               "level": level, "hybrid": enc.hybrid, "tasks": _summary(results),
               "seconds": round(time.perf_counter() - started, 1)}
+    if frozen_suite:
+        report.update(frozen_suite=frozen_suite, native_run=native_run or run,
+                      native_state=_tag(native_state_file or state_file))
     text = _plain(report)
-    Path(f"/runs/{run}/suite-{_tag(state_file)}-{receiver}.json").write_text(text)
+    path.with_suffix(".json").write_text(text)
     runs.commit()
     return text
 

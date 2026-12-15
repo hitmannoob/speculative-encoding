@@ -145,6 +145,15 @@ answers = answer_vllm("encoded/", max_model_len=40960)          # vLLM in a subp
   `Encoded.load_folder(folder)` reads every item.
 - **Prefix algebra.** `prefix_ops` concatenates separately encoded documents, extends a
   served prefix with native tokens and truncates.
+- **Where prefixes live.** `encode(..., prefix_device="cpu")` (default) returns prefixes in
+  pageable CPU memory, copied through two small pinned staging buffers; `"pinned"` keeps them
+  in pinned memory, which the vLLM connector uploads asynchronously (torch keeps that memory
+  cached after the prefix is freed); `"cuda"` leaves them on the GPU, with no copy, for a vLLM
+  engine in the same process (outside its `gpu_memory_utilization` budget).
+- **FP8 KV caches.** The vLLM connector writes injected K/V through the attention backend's
+  own cache writer, so `kv_cache_dtype="fp8"` (passed through `VLLMEngine(...)`'s extra
+  `vllm.LLM` options) quantizes the prefix with each layer's scales. MLA backends are not
+  supported.
 
 ## Speed
 
@@ -190,24 +199,31 @@ about 4% of the translator) were trained, against two frozen receivers (Ministra
   `tests/test_training.py`.
 
 Retention (receiver accuracy from Inkling's translated cache / from the document itself; strict
-grading, paired, step 1500; HotpotQA + SQuAD validation, BoolQ, RACE, QuALITY, 16k-token
-HotpotQA):
+grading, paired, 245-question frozen suite covering HotpotQA, SQuAD, BoolQ, RACE, QuALITY, and
+16k-token HotpotQA, `0` skipped):
 
-| Receiver | trained against | step 1500 | + long-doc step 250 |
-|---|---|---|---|
-| Ministral 3 8B | yes | 95% | — |
-| Qwen3 14B | yes | 94.0% | **95.7%** |
-| Qwen3.5 9B | no | 95% | — |
-| Llama 3.1 8B | no | — | **91.8%** *(93.5% on ≤8k)* |
-| Gemma 4 12B | no | 89.4% | **90.4%** |
-| Gemma 3 12B | no | 90% | — |
-| Ministral 3 14B | step 250 | 86.7% | **87.1%** |
+| Receiver | trained against | H200 long-doc (step 625) | `longqa-v1` (step 100) | **`longqa-v2` (step 250)** | `v2` vs base (W/L, *p*) | `v2` `long32k` (`n=25`) |
+|---|---|---:|---:|---:|---|---:|
+| Ministral 3 8B | yes | 96.1% | 96.1% | **99.0%** | +2.9pp (8/2, 0.11) | **111.8%** (`19/17`) |
+| Ministral 3 14B | yes | 92.8% | 92.8% | **96.6%** | +3.9pp (9/1, **0.022**) | **105.6%** (`19/18`) |
+| Qwen3.5 9B | no (hybrid) | 95.0% | 96.8% | **96.4%** | +1.4pp (4/1, 0.38) | 81.0% (`17/21`) |
+| Qwen3 14B | yes | 92.7% | 94.0% | **95.4%** | +2.8pp (6/0, **0.031**) | 84.2% (`16/19`) |
+| Llama 3.1 8B | `v2` | 87.8% | 87.3% | **91.2%** | +3.4pp (7/0, **0.016**) | **93.8%** (`15/16`) |
+| Gemma 4 12B | no (hybrid) | 87.3% | 88.7% | **90.1%** | +2.7pp (6/0, **0.031**) | **94.4%** (`17/18`) |
+| Gemma 3 12B | no (hybrid) | 87.2% | 88.5% | **88.5%** | +1.4pp (4/1, 0.38) | **100.0%** (`17/17`) |
+| **7-peer average** | | **91.3%** | **92.0%** | **93.9%** | **+2.6pp (44/5, `<1e-8`)** | **95.8%** *(95.2% pooled, `p=0.36`)* |
 
-All 7 catalog receivers measured (average **92.1%** across all 7 peers). 250 additional
-phase-batched single-GPU long-doc QA distillation steps (`scripts/train_inkling.py::train_single`,
-2.5k–10k docs on 1x H200) lifted every re-evaluated receiver. The released 128x compressor works
-on Inkling's translated cache unchanged (QuALITY, ~5.6k tokens kept as ~44: 87-91% of the full
-translated cache).
+`scripts/longqa_inkling_v2.py` trains only Inkling's 86.9M sender weights for 250 steps (batch 4,
+cosine `lr=5e-6`, up to 16k tokens on 1x B200) on offline failure-mined QuALITY + BoolQ + full
+10-paragraph 8k–16k HotpotQA + short-QA anchor across all 4 full-attention peers, holding **RACE
+100% out of distribution**. Every peer and every task improved over the H200 step-625 baseline
+(44 wins / 5 losses, `p < 1e-8`): `long16k` jumped `90.5% -> 95.9%` pooled (`96.6%` macro, 4/0),
+100% OOD `RACE` jumped `87.2% -> 89.7%` (9/1, `p = 0.022`), `SQuAD` reached `99.7%` (`304/305`),
+`BoolQ` `95.3%` (8/0), `HotpotQA` `94.7%` (9/0), and `QuALITY` `86.5%`. Extrapolating 2x past
+the 16k training cap to `long32k` (`n=25` per peer, `0` skipped) holds **95.2%** pooled
+(`120/126`, **95.8%** macro, all 7 peers statistically indistinguishable from native, `p >= 0.22`).
+The released 128x compressor works on Inkling's translated cache unchanged (QuALITY, ~5.6k tokens
+kept as ~44: 87-91% of the full translated cache).
 
 ### The other direction: Inkling 2 Mini as a receiver
 
@@ -258,9 +274,10 @@ vLLM with zero duplicate Hugging Face models on the GPU:
   into pinned host RAM during native `FLASH_ATTN` + `INKLING_SCONV_SWA` + NVFP4/MXFP8 MoE prefill:
   **23.9 GB peak VRAM** (17.6 GiB weights) and **`0.38s` (8k) / `0.80s` (16k) / `1.72s` (32k)**
   steady-state (**10.5x faster** than HF, +130 ms capture overhead). Despite NVFP4/MXFP8 experts
-  vs HF bf16 training, `step250` achieves **46/46 (100%) QA hit agreement** with HF bf16 on
-  `Qwen3 14B` (37/46 hits, 100% retention vs native, 0 disagreements, 0 retraining). Wired into
-  `scripts/swarm_xmodel.py` (`--sender-backend vllm`).
+  vs HF bf16 training, `longqa-v2 step250` achieves **45/46 (97.8%) QA hit agreement** (71.7%
+  exact character match, 0 vLLM regressions: `vllm` 36/38 = 94.7% vs `hf` 35/38 = 92.1%; 6/6 on
+  contract and 20/20 agreement on long QA) with HF bf16 on `Qwen3 14B` with 0 retraining. Wired
+  into `scripts/swarm_xmodel.py` (`--sender-backend vllm`).
 - **Inkling as a vLLM receiver (`serving/vllm_looped_target.py`).** `VLLMLoopedCacheWriter`
   projects Inkling's `UnifiedHead` one visit at a time (~150 MB transient VRAM at 32k) and
   launches Inkling's Triton `_attn_prologue_kernel` (`FUSE_QR=False`) to write all 48 paged KV

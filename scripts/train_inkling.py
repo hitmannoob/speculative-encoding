@@ -801,6 +801,12 @@ class SingleGPUTrainer:
             torch.cuda.empty_cache()
         return items
 
+    def _document_loss(self, row, key, sample, rows_gpu):
+        interface, _ = self.receivers[key]
+        prepared = self.training.prepare(interface, sample, rows_gpu, self.device, stage=self.stage)
+        hidden = self.training.translate(self.translator, LOOPED, prepared, interface)
+        return self.training.loss_for(self.stage, interface, prepared, hidden)
+
     def train_batch(self, batch_items):
         """One GradNorm-balanced optimizer step over ``batch_items`` (each ``(row, samples,
         rows_cpu)``). Keeps all receivers resident on H200/B200; swaps per receiver on 80 GB GPUs."""
@@ -826,10 +832,7 @@ class SingleGPUTrainer:
                         continue
                     try:
                         rows_gpu = rows_cpu.to(self.device, non_blocking=True)
-                        prepared = training.prepare(
-                            interface, sample, rows_gpu, self.device, stage=self.stage)
-                        hidden = training.translate(self.translator, LOOPED, prepared, interface)
-                        loss = training.loss_for(self.stage, interface, prepared, hidden)
+                        loss = self._document_loss(row, key, sample, rows_gpu)
                         grads = torch.autograd.grad(loss, self.trainable)
                         losses.append(float(loss.detach()))
                         if accum is None:
@@ -837,7 +840,7 @@ class SingleGPUTrainer:
                         else:
                             for a, g in zip(accum, grads):
                                 a.add_(g.float())
-                        del rows_gpu, prepared, hidden, loss, grads
+                        del rows_gpu, loss, grads
                     except torch.OutOfMemoryError as error:
                         torch.cuda.empty_cache()
                         skipped.append(f"{key}:{row['id']}:{str(error)[:80]}")
@@ -877,7 +880,7 @@ class SingleGPUTrainer:
             record["skipped"] = skipped
         return record
 
-    def evaluate(self, rows, *, qa_rows=20, max_new_tokens=48):
+    def evaluate(self, rows, *, qa_rows=20, max_new_tokens=48, record_pairs=False):
         """Phase-batched evaluation on 1 GPU: Inkling runs once over all eval + contract rows,
         then each receiver evaluates KL + short QA + long QA one at a time."""
 
@@ -895,7 +898,7 @@ class SingleGPUTrainer:
         eval_ids = {r["id"] for r in rows}
 
         extracted = self.extract_source_rows(list(rows) + contract_rows)
-        totals, qa_short, qa_long = {}, {}, {}
+        totals, qa_short, qa_long, pairs = {}, {}, {}, []
         if self.resident_receivers:
             self.load_receivers_to_gpu()
 
@@ -949,6 +952,10 @@ class SingleGPUTrainer:
                                 entry["hit"].append(
                                     se_prompts.normalize_text(row["answer"])
                                     in se_prompts.normalize_text(text))
+                            if record_pairs:
+                                pairs.append({"receiver": key, "id": rid, "long": rid in long_ids,
+                                              **{arm: bucket[key][arm]["hit"][-1]
+                                                 for arm in ("native", "translated")}})
                         del rows_gpu
             finally:
                 if swap:
@@ -969,6 +976,8 @@ class SingleGPUTrainer:
         }
         if qa_long:
             report["qa_long"] = summarize_qa(qa_long)
+        if record_pairs:
+            report["pairs"] = pairs
         return report
 
     def save(self, folder, *, snapshot=False):
