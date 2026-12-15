@@ -193,7 +193,11 @@ about 4% of the translator) were trained, against two frozen receivers (Ministra
   `looped.LoopedSource` reads its 49 streams (embedding + every visit) and prefills in chunks
   through its own cache. `models.CATALOG["inkling2-mini"]` loads it.
 - `checkpoints.add_source` / `load_source_state` add a new source to any checkpoint;
-  `training` holds the two stages (per-head K/V fit, then KL to the native cache).
+  `checkpoints.resolve("inkling2-mini", "qwen3-14b")` and `checkpoints.load_resolved(...)`
+  fetch both the base translator and the trained Inkling adapters (`d-s-b/speculative-encoding-inkling2-mini`,
+  private during release prep; `source-inkling2-mini.pt` `v2-step250` + `target-inkling2-mini.pt`
+  `recv-s2-step1000`, bf16).
+- `training` holds the two stages (per-head K/V fit, then KL to the native cache).
 - `scripts/train_inkling.py` (data, 2-GPU training on Modal), `scripts/eval_inkling.py`
   (paired evaluation through `SpeculativeEncoder`), `tests/test_looped.py`,
   `tests/test_training.py`.
@@ -267,7 +271,9 @@ vLLM with zero duplicate Hugging Face models on the GPU:
   vLLM weights (`input_layernorm`, K/V slice of `qkv_proj`, optional `k_norm`, `rotary_emb`) with
   `evict_after_load=True` and sub-block tail guards. `Qwen3 14B` fits on a single 80 GB H100
   (75.7 GB peak vs OOM before) and runs **1.91x faster** end-to-end at 32k on H100 (`4.15s` vs
-  `7.94s` text, 4 docs x 4 Qs) and **2.59x faster** on RTX PRO 6000 (`5.62s` vs `14.54s` text).
+  `7.94s` text, 4 docs x 4 Qs) and **2.87x faster** on RTX PRO 6000 with `longqa-v2 step250`
+  (`5.09s` vs `14.59s` text, `9/9 = 100%` at 32k; `Ministral 3 8B` **2.19x faster** at 32k,
+  `4.13s` vs `9.05s` text, `28/30 = 93.3%` overall across 8k/16k/32k).
 - **Inkling as a vLLM sender (`serving/vllm_looped.py`).** `VLLMLoopedSource` wraps the official
   `vllm/vllm-openai:inkling-2-mini` engine (Blackwell: RTX PRO 6000 / B200; Hopper falls back to
   HF via `--sender-backend hf`) and hooks `Inkling2LoopModel._run_layer` to copy all 49 streams

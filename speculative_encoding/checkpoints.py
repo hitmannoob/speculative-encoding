@@ -520,6 +520,10 @@ def save_translator(directory, translator: UnifiedTranslator, *, extra=None) -> 
 # compressors="<folder with {ratio}>")``.
 
 REPO_ID = "RampPublic/speculative-encoding"
+INKLING_MODEL = "inkling2-mini"
+INKLING_REPO_ID = "d-s-b/speculative-encoding-inkling2-mini"
+INKLING_SOURCE_GEOMETRY = SourceGeometry(49, 2304)
+INKLING_TARGET_GEOMETRY = TargetGeometry(96, 2304)
 TRANSLATOR_FOLDER = "translator"
 COMPRESSOR_FOLDER = "compressor-{ratio}x"
 COMPRESSOR_FILE = "compressor-step-002400.pt"
@@ -532,6 +536,8 @@ class Resolved:
     compressors: dict = field(default_factory=dict)  # {ratio: compressor .pt path}
     files: list = field(default_factory=list)  # the repo paths downloaded
     revision: str | None = None  # the repo commit the files come from
+    extra_sources: dict = field(default_factory=dict)  # {model: local source-<model>.pt path}
+    extra_targets: dict = field(default_factory=dict)  # {model: local target-<model>.pt path}
 
 
 def compressor_folder(ratio, compressors: str = COMPRESSOR_FOLDER) -> str:
@@ -572,13 +578,37 @@ def pair_files(files, source: str, target: str, *, translator: str = TRANSLATOR_
     return needed
 
 
+def resolve_inkling(role: str = "both", *, repo_id: str = INKLING_REPO_ID,
+                    revision: str | None = None, local_dir=None,
+                    token=None) -> dict[str, Path]:
+    """Download Inkling 2 Mini adapter weights (``source``, ``target``, or ``both``) from
+    ``repo_id`` (default ``INKLING_REPO_ID``)."""
+
+    from huggingface_hub import hf_hub_download
+
+    if role not in ("source", "target", "both"):
+        raise ValueError(f"role must be 'source', 'target', or 'both', got {role!r}")
+    want = ("source", "target") if role == "both" else (role,)
+    out = {}
+    for part in want:
+        filename = f"{part}-{INKLING_MODEL}.pt"
+        out[part] = Path(hf_hub_download(
+            repo_id, filename, revision=revision, local_dir=local_dir, token=token))
+    return out
+
+
 def resolve(source: str, target: str, *, ratios=(), repo_id: str = REPO_ID,
             translator: str = TRANSLATOR_FOLDER, compressors: str = COMPRESSOR_FOLDER,
-            revision: str | None = None, local_dir=None, token=None) -> Resolved:
+            revision: str | None = None, local_dir=None, token=None,
+            inkling_repo_id: str = INKLING_REPO_ID,
+            inkling_revision: str | None = None) -> Resolved:
     """Download (or find in the Hugging Face cache) only the files ``source -> target``
     needs, with one compressor per ``ratios`` entry; returns the local checkpoint folder
-    and compressor paths. ``local_dir``: download there instead of the Hugging Face cache.
-    Uses the cached Hugging Face login unless ``token`` is given."""
+    and compressor paths. When ``source`` or ``target`` is ``"inkling2-mini"`` and not
+    present in ``repo_id``, downloads the corresponding adapter from ``inkling_repo_id``
+    into ``Resolved.extra_sources`` / ``Resolved.extra_targets``. ``local_dir``: download
+    there instead of the Hugging Face cache. Uses the cached Hugging Face login unless
+    ``token`` is given."""
 
     import json
 
@@ -592,13 +622,74 @@ def resolve(source: str, target: str, *, ratios=(), repo_id: str = REPO_ID,
         return Path(hf_hub_download(repo_id, path, revision=commit, local_dir=local_dir,
                                     token=token))
 
+    extra_sources, extra_targets = {}, {}
+    need_inkling_src = source == INKLING_MODEL
+    need_inkling_tgt = target == INKLING_MODEL
+    if need_inkling_src or need_inkling_tgt:
+        role = "both" if (need_inkling_src and need_inkling_tgt) else (
+            "source" if need_inkling_src else "target")
+        ink_paths = resolve_inkling(role, repo_id=inkling_repo_id, revision=inkling_revision,
+                                    local_dir=local_dir, token=token)
+        if need_inkling_src:
+            extra_sources[INKLING_MODEL] = ink_paths["source"]
+        if need_inkling_tgt:
+            extra_targets[INKLING_MODEL] = ink_paths["target"]
+
     layout = dict(translator=translator, compressors=compressors, ratios=ratios)
     manifest = None
     if f"{translator}/manifest.json" in files:
         manifest = json.loads(fetch(f"{translator}/manifest.json").read_text())
-    needed = pair_files(files, source, target, manifest=manifest, **layout)
+
+    if need_inkling_tgt and f"{translator}/manifest.json" not in files:
+        # Base milestone repo has no adapter-inkling2-mini.pt: download shared files + compressors.
+        needed = [f"{translator}/{name}" for name in MILESTONE_FILES]
+        for ratio in ratios:
+            base = compressor_folder(ratio, compressors)
+            needed += [f"{base}/{COMPRESSOR_FILE}", f"{base}/config.json"]
+        missing = [path for path in needed if path not in set(files)]
+        if missing:
+            raise FileNotFoundError(f"not in the checkpoint repo: {missing}")
+    else:
+        pair_src = target if (need_inkling_src and manifest is not None
+                              and INKLING_MODEL not in manifest["files"]["sources"]) else source
+        needed = pair_files(files, pair_src, target, manifest=manifest, **layout)
+
     local = {path: fetch(path) for path in needed}
     found = {float(ratio): local[f"{compressor_folder(ratio, compressors)}/{COMPRESSOR_FILE}"]
              for ratio in ratios}
     return Resolved(checkpoint=local[needed[0]].parent, compressors=found, files=needed,
-                    revision=commit)
+                    revision=commit, extra_sources=extra_sources, extra_targets=extra_targets)
+
+
+def load_resolved(resolved: Resolved, *, sources=None, targets=None, dtype=None,
+                  map_location="cpu") -> UnifiedTranslator:
+    """Load a ``UnifiedTranslator`` from ``Resolved``, automatically attaching any
+    ``extra_sources`` / ``extra_targets`` (such as ``inkling2-mini``)."""
+
+    base_sources = None if sources is None else [
+        s for s in ([sources] if isinstance(sources, str) else list(sources))
+        if s not in resolved.extra_sources
+    ]
+    base_targets = None if targets is None else [
+        t for t in ([targets] if isinstance(targets, str) else list(targets))
+        if t not in resolved.extra_targets
+    ]
+    translator = load_checkpoint(resolved.checkpoint, sources=base_sources,
+                                 targets=base_targets, dtype=dtype, map_location=map_location)
+    want_sources = set(resolved.extra_sources) if sources is None else (
+        set([sources] if isinstance(sources, str) else sources) & set(resolved.extra_sources))
+    want_targets = set(resolved.extra_targets) if targets is None else (
+        set([targets] if isinstance(targets, str) else targets) & set(resolved.extra_targets))
+    for key in sorted(want_sources):
+        if key == INKLING_MODEL:
+            add_source(translator, key, INKLING_SOURCE_GEOMETRY)
+            saved = _torch_load(resolved.extra_sources[key], map_location)
+            load_source_state(translator, key, saved.get("source", saved))
+    for key in sorted(want_targets):
+        if key == INKLING_MODEL:
+            add_target(translator, key, INKLING_TARGET_GEOMETRY, state_init="random")
+            saved = _torch_load(resolved.extra_targets[key], map_location)
+            load_target_state(translator, key, saved.get("target", saved))
+    if dtype is not None:
+        translator.to(dtype)
+    return translator

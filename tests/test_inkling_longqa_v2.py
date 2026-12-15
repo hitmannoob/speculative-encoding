@@ -195,3 +195,52 @@ def test_train_batch_oom_switches_to_swap_mode_and_retries(monkeypatch, tiny_v2_
     assert "skipped" not in record
     assert record["step"] == 1
     assert record["upweighted"] == 1
+
+
+def test_checkpoints_resolve_inkling_both_directions(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import huggingface_hub
+    from speculative_encoding import checkpoints
+
+    fake_files = [
+        SimpleNamespace(rfilename="translator/meta.json"),
+        SimpleNamespace(rfilename="translator/encoder.pt"),
+        SimpleNamespace(rfilename="translator/decoder.pt"),
+        SimpleNamespace(rfilename="translator/adapter-qwen3-14b.pt"),
+    ]
+
+    class FakeApi:
+        def __init__(self, token=None):
+            pass
+
+        def model_info(self, repo_id, revision=None):
+            assert repo_id == checkpoints.REPO_ID
+            return SimpleNamespace(siblings=fake_files, sha="deadbeef")
+
+    downloads = []
+
+    def fake_download(repo_id, filename, **kwargs):
+        downloads.append((repo_id, filename))
+        out = tmp_path / repo_id.replace("/", "_") / filename
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"ok")
+        return str(out)
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+
+    # Inkling as sender -> qwen3-14b
+    res_send = checkpoints.resolve("inkling2-mini", "qwen3-14b")
+    assert "inkling2-mini" in res_send.extra_sources
+    assert res_send.extra_targets == {}
+    assert (checkpoints.INKLING_REPO_ID, "source-inkling2-mini.pt") in downloads
+    assert (checkpoints.REPO_ID, "translator/adapter-qwen3-14b.pt") in downloads
+
+    downloads.clear()
+    # qwen3-14b -> Inkling as receiver
+    res_recv = checkpoints.resolve("qwen3-14b", "inkling2-mini")
+    assert res_recv.extra_sources == {}
+    assert "inkling2-mini" in res_recv.extra_targets
+    assert (checkpoints.INKLING_REPO_ID, "target-inkling2-mini.pt") in downloads
+    assert (checkpoints.REPO_ID, "translator/meta.json") in downloads
+    assert all("adapter-inkling2-mini" not in f for _, f in downloads)
