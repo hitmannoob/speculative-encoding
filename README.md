@@ -215,6 +215,49 @@ HF_SECRET=<secret> ACCELERATOR=H200 SOURCE=ministral3-8b TARGET=qwen3-14b BENCHM
   The first call on a new length compiles and tunes, so time from the second.
 - The target's header is built once per encoder, and a stored memory tokenizes the document for each target once.
 
+## Adding a model post-training: Inkling 2 Mini
+
+`thinkingmachines/Inkling-2-Mini` (`inkling2-mini`) joins the released translator as an eighth
+model in both directions, without retraining the shared blocks: only its own source weights
+(86.9M parameters) and target head (171.7M parameters) were trained against the frozen
+translator, using `checkpoints.add_source` / `add_target` and `training.py`.
+
+Inkling is a looped hybrid (layers 6-17 run three times: 48 layer visits from 24 modules, with
+block attention residuals and short convolutions; requires `transformers>=5.24.1`, e.g.
+`uv pip install transformers==5.24.1`). `looped.LoopedSource` reads its 49 source
+streams (embedding + every visit) in 2,048-token chunks; `looped_target.LoopedTarget` writes
+its 48-visit cache from 96 predicted attention-input streams (key and value inputs per visit),
+re-reading the last few document tokens natively for the post-attention convolution states.
+
+```python
+from speculative_encoding import checkpoints
+from speculative_encoding.api import SpeculativeEncoder
+
+found = checkpoints.resolve("inkling2-mini", "qwen3-14b")
+enc = SpeculativeEncoder.from_pretrained(found, "inkling2-mini", "qwen3-14b")
+```
+
+When `inkling2-mini` is not in the base checkpoint repo, `checkpoints.resolve` fetches the
+trained adapters (`source-inkling2-mini.pt`, `target-inkling2-mini.pt`) from
+[`d-s-b/speculative-encoding-inkling2-mini`](https://huggingface.co/d-s-b/speculative-encoding-inkling2-mini),
+and `checkpoints.load_resolved(found)` (or `SpeculativeEncoder.from_pretrained(found, ...)`,
+and the CLI's `--checkpoint hf`) attaches them automatically.
+
+Strict paired QA retention (translated cache accuracy / native accuracy) across all 7 catalog
+peers (245-question suite up to 16k tokens + 25 32k HotpotQA questions as sender; 290 questions
+up to 16k tokens as receiver):
+
+| Peer | `Inkling -> peer` (≤16k) | `Inkling -> peer` (32k) | `peer -> Inkling` (≤8k / overall) |
+|---|---:|---:|---:|
+| Qwen3 14B | 95.4% | 84.2% | 98.0% / 96.4% |
+| Ministral 3 8B | 99.0% | 111.8% | 98.0% / 97.2% |
+| Ministral 3 14B | 96.6% | 105.6% | 98.0% / 97.2% |
+| Qwen3.5 9B | 96.4% | 81.0% | 99.5% / 97.2% |
+| Llama 3.1 8B | 91.2% | 93.8% | 99.0% / 96.8% |
+| Gemma 4 12B | 90.1% | 94.4% | 98.0% / 96.0% |
+| Gemma 3 12B | 88.5% | 100.0% | 96.6% / 92.4% |
+| **7-peer average** | **93.9%** | **95.8%** | **98.2% / 96.2%** |
+
 ## Smaller GPUs
 
 - The source model stays on the CPU except during its prefill.
@@ -245,7 +288,9 @@ Read in this order:
 | `speculative_encoding/encode.py` | the encode stage: translator direction, cache writers, KVzip selection, stored encoder output |
 | `speculative_encoding/prompts.py` | token alignment, chat rendering and samples, grading |
 | `speculative_encoding/models.py` | the model catalog, loading models, source hidden states |
-| `speculative_encoding/checkpoints.py` | loading any checkpoint format, splitting, saving, downloading one pair |
+| `speculative_encoding/checkpoints.py` | loading any checkpoint format, adding sources/targets, splitting, saving, downloading one pair |
+| `speculative_encoding/looped.py`, `looped_target.py` | looped decoders (Inkling 2 Mini) as translator sources and targets |
+| `speculative_encoding/training.py` | two-stage adapter training (per-head K/V fit, answer KL distillation, balanced gradients) |
 | `speculative_encoding/handoff.py`, `prefix_ops.py` | encoding from token ids (relays); prefix algebra and key rotation |
 | `speculative_encoding/settings.py` | library switches; CUDA vs CPU/MPS |
 | `speculative_encoding/translator/` | `model` (the translator), `compressor`, `hf` (each model's HF interface), `fast_inference` and `kernels` (CUDA fast path) |

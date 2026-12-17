@@ -59,9 +59,17 @@ def catalog_geometries(models) -> tuple[dict[str, SourceGeometry], dict[str, Tar
             window = (getattr(text, "sliding_window", None)
                       or getattr(text, "attention_chunk_size", None))
             layer_types = ["sliding_attention" if window is not None else "full_attention"] * layers
-        sources[key] = SourceGeometry(streams=layers + 1, width=int(text.hidden_size))
-        targets[key] = TargetGeometry(layers=layers, width=int(text.hidden_size),
-                                      layer_types=tuple(layer_types))
+        from speculative_encoding.looped import is_looped, visit_layers
+
+        width = int(text.hidden_size)
+        if is_looped(text):
+            visits = len(visit_layers(text))
+            sources[key] = SourceGeometry(streams=1 + visits, width=width)
+            targets[key] = TargetGeometry(layers=2 * visits, width=width)
+        else:
+            sources[key] = SourceGeometry(streams=layers + 1, width=width)
+            targets[key] = TargetGeometry(layers=layers, width=width,
+                                          layer_types=tuple(layer_types))
     return sources, targets
 
 
@@ -313,6 +321,154 @@ def load_checkpoint(path, sources=None, targets=None, dtype=None, map_location="
     return load(path, sources=sources, targets=targets, dtype=dtype, map_location=map_location)
 
 
+# ---- Adding a source or target -----------------------------------------------------------------
+# A model the checkpoint was not trained with joins post-training: its own encoder tensors
+# (``SOURCE_PARAMETERS``) and/or output head (``UnifiedHead``) train against the frozen shared
+# blocks, and move in and out as small per-model files (``source-<model>.pt`` / ``target-<model>.pt``).
+
+def add_source(translator: UnifiedTranslator, key: str, geometry: SourceGeometry, *,
+               state_init: str = "random", references: dict | None = None,
+               generator: torch.Generator | None = None) -> None:
+    """Register ``key`` as a source of ``translator`` with freshly initialized weights.
+    ``state_init="depth_mean"`` initializes each stream's state to the mean of the other
+    sources' states interpolated to the same relative depth (pass ``references=checkpoint_states(folder)``
+    when the translator was loaded without other sources)."""
+
+    from speculative_encoding.translator.model import _interp
+
+    encoder, name = translator.encoder, _key(key)
+    if name in encoder.states:
+        raise ValueError(f"{key} is already a source of this translator")
+    reference = next(encoder.blocks.parameters())
+    device, dtype, width = reference.device, reference.dtype, translator.config.width
+    streams, model_width = int(geometry.streams), int(geometry.width)
+
+    gains = torch.ones(streams, model_width)
+    bound = 1.0 / model_width ** 0.5
+    maps = (torch.rand(streams, model_width, width, generator=generator, dtype=torch.float32) * 2 - 1) * bound
+    if state_init == "random":
+        state = torch.randn(streams, width, generator=generator) * 0.02
+    elif state_init == "depth_mean":
+        references = dict(encoder.states) if references is None else dict(references)
+        if not references:
+            raise ValueError("depth_mean needs reference states: load the translator with its "
+                             "sources or pass references=checkpoint_states(folder)")
+        state = torch.stack([_interp(streams, value.shape[0]) @ value.detach().float().cpu()
+                             for value in references.values()]).mean(0)
+    else:
+        raise ValueError(f"state_init: random or depth_mean, not {state_init!r}")
+    for table, value in ((encoder.gains, gains), (encoder.maps, maps), (encoder.states, state)):
+        table[name] = torch.nn.Parameter(value.to(device=device, dtype=dtype))
+    encoder.sources[key] = geometry
+    translator.sources[key] = geometry
+
+
+def checkpoint_states(folder) -> dict[str, torch.Tensor]:
+    """Every source's per-stream state ``[streams, width]`` in a milestone or split folder,
+    read through mmap without loading the input maps."""
+
+    folder = Path(folder)
+    kind = checkpoint_format(folder)
+    if kind == "milestone":
+        tables, prefix = [_torch_load(folder / "encoder.pt", "cpu")], "states."
+    elif kind == "split":
+        manifest = json.loads((folder / "manifest.json").read_text())
+        tables = [_torch_load(folder / name, "cpu")
+                  for name in manifest["files"]["sources"].values()]
+        prefix = "encoder.states."
+    else:
+        raise ValueError(f"{folder}: checkpoint_states reads milestone or split folders")
+    return {name[len(prefix):]: value.float().clone() for table in tables
+            for name, value in table.items() if name.startswith(prefix)}
+
+
+def source_state(translator: UnifiedTranslator, key: str) -> dict:
+    """One source's tensors, keyed as in the translator's state dict."""
+
+    name = _key(key)
+    return {f"encoder.{part}.{name}": getattr(translator.encoder, part)[name].detach()
+            for part in SOURCE_PARAMETERS}
+
+
+def load_source_state(translator: UnifiedTranslator, key: str, state: dict) -> None:
+    """Copy ``source_state``'s tensors into an added source of the same geometry."""
+
+    _check_keys(state, set(source_state(translator, key)), f"source {key}")
+    name = _key(key)
+    with torch.no_grad():
+        for part in SOURCE_PARAMETERS:
+            getattr(translator.encoder, part)[name].copy_(state[f"encoder.{part}.{name}"])
+
+
+def add_target(translator: UnifiedTranslator, key: str, geometry: TargetGeometry, *,
+               state_init: str = "mean", references: dict | None = None,
+               seed: int = 0) -> None:
+    """Register ``key`` as a target of ``translator`` with a fresh ``UnifiedHead``.
+    ``state_init="mean"`` averages existing heads' states of matching shape (pass
+    ``references=checkpoint_head_states(folder)`` when loaded without other targets);
+    ``"random"`` keeps ``UnifiedHead``'s default initialization."""
+
+    from speculative_encoding.translator.model import UnifiedHead
+
+    name = _key(key)
+    if name in translator.heads:
+        raise ValueError(f"{key} is already a target of this translator")
+    reference = next(translator.decoder.blocks.parameters())
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        head = UnifiedHead(geometry, translator.config)
+    head = head.to(device=reference.device, dtype=reference.dtype)
+    if state_init == "mean":
+        pool = ([other.state.detach() for other in translator.heads.values()]
+                if references is None else [v.to(reference.device) for v in references.values()])
+        states = [s.to(head.state.dtype) for s in pool if s.shape == head.state.shape]
+        if not states:
+            raise ValueError("state_init='mean' needs heads with the same stream count; "
+                             "use 'random'")
+        with torch.no_grad():
+            head.state.copy_(torch.stack(states).mean(0))
+    elif state_init != "random":
+        raise ValueError(f"state_init: mean or random, not {state_init!r}")
+    translator.heads[name] = head
+    translator.targets[key] = geometry
+
+
+def checkpoint_head_states(folder) -> dict[str, torch.Tensor]:
+    """Every target head's per-stream ``state`` present in a milestone or split folder."""
+
+    folder = Path(folder)
+    kind = checkpoint_format(folder)
+    states = {}
+    if kind == "milestone":
+        for path in sorted(folder.glob("adapter-*.pt")):
+            states[path.stem[len("adapter-"):]] = _torch_load(path, "cpu")["state"].float().clone()
+    elif kind == "split":
+        manifest = json.loads((folder / "manifest.json").read_text())
+        for model, name in manifest["files"]["targets"].items():
+            if (folder / name).exists():
+                table = _torch_load(folder / name, "cpu")
+                states[model] = table[f"heads.{_key(model)}.state"].float().clone()
+    else:
+        raise ValueError(f"{folder}: checkpoint_head_states reads milestone or split folders")
+    return states
+
+
+def target_state(translator: UnifiedTranslator, key: str) -> dict:
+    """One target head's tensors, keyed as in the translator's state dict."""
+
+    name = _key(key)
+    return {f"heads.{name}.{part}": value.detach()
+            for part, value in translator.heads[name].state_dict().items()}
+
+
+def load_target_state(translator: UnifiedTranslator, key: str, state: dict) -> None:
+    _check_keys(state, set(target_state(translator, key)), f"target {key}")
+    name = _key(key)
+    prefix = f"heads.{name}."
+    translator.heads[name].load_state_dict(
+        {k[len(prefix):]: v for k, v in state.items()}, strict=True)
+
+
 # ---- Saving a translator -----------------------------------------------------------------------
 # Native checkpoint I/O: ``translator.pt`` plus ``meta.json``.
 
@@ -356,6 +512,8 @@ def save_translator(directory, translator: UnifiedTranslator, *, extra=None) -> 
 # compressors="<folder with {ratio}>")``.
 
 REPO_ID = "RampPublic/speculative-encoding"
+INKLING_MODEL = "inkling2-mini"
+INKLING_REPO_ID = "d-s-b/speculative-encoding-inkling2-mini"
 TRANSLATOR_FOLDER = "translator"
 COMPRESSOR_FOLDER = "compressor-{ratio}x"
 COMPRESSOR_FILE = "compressor-step-002400.pt"
@@ -368,6 +526,10 @@ class Resolved:
     compressors: dict = field(default_factory=dict)  # {ratio: compressor .pt path}
     files: list = field(default_factory=list)  # the repo paths downloaded
     revision: str | None = None  # the repo commit the files come from
+    source: str | None = None
+    target: str | None = None
+    extra_sources: dict = field(default_factory=dict)  # {model: local source-<model>.pt path}
+    extra_targets: dict = field(default_factory=dict)  # {model: local target-<model>.pt path}
 
 
 def hub_revision(folder) -> str | None:
@@ -418,18 +580,23 @@ def pair_files(files, source: str, target: str, *, translator: str = TRANSLATOR_
 
 def resolve(source: str, target: str, *, ratios=(), repo_id: str = REPO_ID,
             translator: str = TRANSLATOR_FOLDER, compressors: str = COMPRESSOR_FOLDER,
-            revision: str | None = None, local_dir=None, token=None) -> Resolved:
+            revision: str | None = None, local_dir=None, token=None,
+            inkling_repo_id: str = INKLING_REPO_ID,
+            inkling_revision: str | None = None) -> Resolved:
     """Download (or find in the Hugging Face cache) only the files ``source -> target``
     needs, with one compressor per ``ratios`` entry; returns the local checkpoint folder
-    and compressor paths. ``local_dir``: download there instead of the Hugging Face cache.
-    Uses the cached Hugging Face login unless ``token`` is given."""
-
-    import json
+    and compressor paths. If ``source`` or ``target`` is ``"inkling2-mini"`` and not
+    present in ``repo_id``, downloads its adapter from ``inkling_repo_id`` into
+    ``extra_sources`` / ``extra_targets`` (pass the ``Resolved`` object to
+    ``load_resolved`` or ``SpeculativeEncoder.from_pretrained``). ``local_dir``: download
+    there instead of the Hugging Face cache. Uses the cached Hugging Face login unless
+    ``token`` is given."""
 
     from huggingface_hub import HfApi, hf_hub_download
 
     info = HfApi(token=token).model_info(repo_id, revision=revision)
     files = [sibling.rfilename for sibling in info.siblings]
+    file_set = set(files)
     commit = info.sha
 
     def fetch(path):  # every file from one commit, so they share one snapshot folder
@@ -437,12 +604,100 @@ def resolve(source: str, target: str, *, ratios=(), repo_id: str = REPO_ID,
                                     token=token))
 
     layout = dict(translator=translator, compressors=compressors, ratios=ratios)
-    manifest = None
-    if f"{translator}/manifest.json" in files:
-        manifest = json.loads(fetch(f"{translator}/manifest.json").read_text())
-    needed = pair_files(files, source, target, manifest=manifest, **layout)
+    is_split = f"{translator}/manifest.json" in file_set
+    manifest = json.loads(fetch(f"{translator}/manifest.json").read_text()) if is_split else None
+    meta = (json.loads(fetch(f"{translator}/meta.json").read_text())
+            if not is_split and f"{translator}/meta.json" in file_set else None)
+
+    extra_sources, extra_targets = {}, {}
+    if is_split:
+        has_ink_src = INKLING_MODEL in manifest["files"]["sources"]
+        has_ink_tgt = INKLING_MODEL in manifest["files"]["targets"]
+    else:
+        endpoints = set((meta or {}).get("config", {}).get("endpoints", ()))
+        has_ink_src = INKLING_MODEL in endpoints
+        has_ink_tgt = f"{translator}/adapter-{INKLING_MODEL}.pt" in file_set
+
+    if source == INKLING_MODEL and not has_ink_src:
+        extra_sources[INKLING_MODEL] = Path(hf_hub_download(
+            inkling_repo_id, f"source-{INKLING_MODEL}.pt",
+            revision=inkling_revision, local_dir=local_dir, token=token))
+    if target == INKLING_MODEL and not has_ink_tgt:
+        extra_targets[INKLING_MODEL] = Path(hf_hub_download(
+            inkling_repo_id, f"target-{INKLING_MODEL}.pt",
+            revision=inkling_revision, local_dir=local_dir, token=token))
+
+    if extra_sources or extra_targets:
+        if is_split:
+            listed = manifest["files"]
+            base_sources = [k for k in ([source] + ([target] if ratios and target != source else []))
+                            if k not in extra_sources]
+            base_targets = [] if target in extra_targets else [target]
+            missing = [k for k in base_sources if k not in listed["sources"]]
+            missing += [k for k in base_targets if k not in listed["targets"]]
+            if missing:
+                raise FileNotFoundError(f"{translator}: no per-model files for {missing}")
+            needed = [f"{translator}/manifest.json", f"{translator}/{listed['shared']}",
+                      *(f"{translator}/{listed['sources'][k]}" for k in base_sources),
+                      *(f"{translator}/{listed['targets'][k]}" for k in base_targets)]
+        else:
+            needed = [f"{translator}/{name}" for name in MILESTONE_FILES]
+            if target not in extra_targets:
+                needed.append(f"{translator}/adapter-{target}.pt")
+        for ratio in ratios:
+            base = compressor_folder(ratio, compressors)
+            needed += [f"{base}/{COMPRESSOR_FILE}", f"{base}/config.json"]
+        missing = [path for path in needed if path not in file_set]
+        if missing:
+            raise FileNotFoundError(f"not in the checkpoint repo: {missing}")
+    else:
+        needed = pair_files(files, source, target, manifest=manifest, **layout)
+
     local = {path: fetch(path) for path in needed}
     found = {float(ratio): local[f"{compressor_folder(ratio, compressors)}/{COMPRESSOR_FILE}"]
              for ratio in ratios}
     return Resolved(checkpoint=local[needed[0]].parent, compressors=found, files=needed,
-                    revision=commit)
+                    revision=commit, source=source, target=target,
+                    extra_sources=extra_sources, extra_targets=extra_targets)
+
+
+def load_resolved(resolved: Resolved, *, sources=None, targets=None, dtype=None,
+                  map_location="cpu") -> UnifiedTranslator:
+    """Load a ``UnifiedTranslator`` from ``Resolved``, attaching any ``extra_sources`` /
+    ``extra_targets`` (such as ``inkling2-mini``)."""
+
+    if sources is None and resolved.source is not None:
+        sources = [resolved.source] + (
+            [resolved.target] if resolved.compressors and resolved.target
+            and resolved.target != resolved.source else [])
+    if targets is None and resolved.target is not None:
+        targets = [resolved.target]
+
+    req_sources = None if sources is None else ([sources] if isinstance(sources, str) else list(sources))
+    req_targets = None if targets is None else ([targets] if isinstance(targets, str) else list(targets))
+    base_sources = None if req_sources is None else [s for s in req_sources if s not in resolved.extra_sources]
+    base_targets = None if req_targets is None else [t for t in req_targets if t not in resolved.extra_targets]
+
+    translator = load_checkpoint(resolved.checkpoint, sources=base_sources,
+                                 targets=base_targets, dtype=dtype, map_location=map_location)
+    want_sources = set(resolved.extra_sources) if req_sources is None else (
+        set(req_sources) & set(resolved.extra_sources))
+    want_targets = set(resolved.extra_targets) if req_targets is None else (
+        set(req_targets) & set(resolved.extra_targets))
+    for key in sorted(want_sources):
+        saved = _torch_load(resolved.extra_sources[key], map_location)
+        state = saved.get("source", saved)
+        gains = state[f"encoder.gains.{_key(key)}"]
+        add_source(translator, key, SourceGeometry(int(gains.shape[0]), int(gains.shape[1])))
+        load_source_state(translator, key, state)
+    for key in sorted(want_targets):
+        saved = _torch_load(resolved.extra_targets[key], map_location)
+        state = saved.get("target", saved)
+        prefix = f"heads.{_key(key)}."
+        layers = sum(1 for k in state if k.startswith(f"{prefix}maps.") and k.endswith(".weight"))
+        width = int(state[f"{prefix}embed_norm.weight"].shape[0])
+        add_target(translator, key, TargetGeometry(layers, width), state_init="random")
+        load_target_state(translator, key, state)
+    if dtype is not None:
+        translator.to(dtype)
+    return translator

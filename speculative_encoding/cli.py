@@ -45,7 +45,7 @@ def _encode(args):
 
         found = checkpoints.resolve(args.source, args.target,
                                     ratios=[float(ratio) for ratio, _, _ in given])
-        checkpoint, compressors = found.checkpoint, {**found.compressors, **compressors}
+        checkpoint, compressors = found, {**found.compressors, **compressors}
     encoder = SpeculativeEncoder.from_pretrained(
         checkpoint, args.source, args.target, compressors=compressors, device=args.device,
         level=args.level, chunk=args.chunk)

@@ -36,7 +36,7 @@ from speculative_encoding import settings
 from speculative_encoding import encode as E
 from speculative_encoding import models as se_models
 from speculative_encoding import prompts as se_prompts
-from speculative_encoding.checkpoints import hub_revision, load_checkpoint
+from speculative_encoding.checkpoints import Resolved, hub_revision, load_checkpoint, load_resolved
 from speculative_encoding.encode import EncodedMemory
 from speculative_encoding.models import CATALOG, HostRows, generation_config, source_rows_host
 from speculative_encoding.translator import compressor as C
@@ -198,6 +198,14 @@ def _first_question(questions) -> str:
     return questions[0].get("text", "") if questions else ""
 
 
+def _load_translator(checkpoint, *, sources, targets, dtype):
+    if isinstance(checkpoint, Resolved):
+        return (load_resolved(checkpoint, sources=sources, targets=targets, dtype=dtype),
+                checkpoint.revision or hub_revision(checkpoint.checkpoint))
+    return (load_checkpoint(checkpoint, sources=sources, targets=targets, dtype=dtype),
+            hub_revision(checkpoint))
+
+
 class SpeculativeEncoder:
     """One source -> target direction of the translator, with optional compressors.
 
@@ -285,15 +293,14 @@ class SpeculativeEncoder:
     @classmethod
     def from_pretrained(cls, checkpoint, source: str, target: str, *, compressors=None,
                         dtype=None, **kwargs):
-        """``checkpoint``: any translator checkpoint folder (``checkpoints.load_checkpoint``
-        detects the format); only this pair's weights are loaded. To download a pair from
-        the paper's Hugging Face repo, see ``checkpoints.resolve``."""
+        """``checkpoint``: any translator checkpoint folder or ``checkpoints.Resolved``
+        (``checkpoints.resolve``); only this pair's weights are loaded."""
 
         # The compressor reads each question through the target's encoder-side input
         # maps (compressor.question_rows), so compression needs those weights too.
         sources = [source] + ([target] if compressors and target != source else [])
-        translator = load_checkpoint(checkpoint, sources=sources, targets=[target], dtype=dtype)
-        kwargs.setdefault("translator_revision", hub_revision(checkpoint))
+        translator, rev = _load_translator(checkpoint, sources=sources, targets=[target], dtype=dtype)
+        kwargs.setdefault("translator_revision", rev)
         return cls(translator, source, target, compressors=compressors, **kwargs)
 
     @classmethod
@@ -311,8 +318,8 @@ class SpeculativeEncoder:
             raise ValueError("pairs: a list of (source, target)")
         targets = sorted({target for _, target in pairs})
         sources = sorted({source for source, _ in pairs} | (set(targets) if compressors else set()))
-        translator = load_checkpoint(checkpoint, sources=sources, targets=targets, dtype=dtype)
-        kwargs.setdefault("translator_revision", hub_revision(checkpoint))
+        translator, rev = _load_translator(checkpoint, sources=sources, targets=targets, dtype=dtype)
+        kwargs.setdefault("translator_revision", rev)
         pool = dict(models or {})
         for key in sorted({key for pair in pairs for key in pair} - set(pool)):
             _, interface, tokenizer = se_models.load_catalog(key, torch.device(device))
@@ -741,8 +748,8 @@ class MultiTargetEncoder:
 
         targets = [targets] if isinstance(targets, str) else list(targets)
         sources = [source] + ([t for t in targets if t != source] if compressors else [])
-        translator = load_checkpoint(checkpoint, sources=sources, targets=targets, dtype=dtype)
-        kwargs.setdefault("translator_revision", hub_revision(checkpoint))
+        translator, rev = _load_translator(checkpoint, sources=sources, targets=targets, dtype=dtype)
+        kwargs.setdefault("translator_revision", rev)
         return cls(translator, source, targets, compressors=compressors, **kwargs)
 
     def encoder(self, target: str) -> SpeculativeEncoder:
